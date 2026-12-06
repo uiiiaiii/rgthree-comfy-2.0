@@ -1,11 +1,12 @@
 import { app } from "../../scripts/app.js";
 import { BaseAnyInputConnectedNode } from "./base_any_input_connected_node.js";
 import { createNodeModeToggleRowWidget } from "./node_mode_toggle_row.js";
-import { PassThroughFollowing } from "./utils.js";
+import { PassThroughFollowing, SUBGRAPH_INPUT_ID, resolveSubgraphInputSource, } from "./utils.js";
 import { NodeTypesString } from "./constants.js";
 import { rgthree } from "./rgthree.js";
 import { watchGraphChanges } from "./utils_graph_change.js";
 import { wait } from "../../rgthree/common/shared_utils.js";
+import { showWarning } from "../../rgthree/common/toast.js";
 const PROPERTY_MATCH_COLORS = "matchColors";
 const PROPERTY_MATCH_TITLE = "matchTitle";
 const PROPERTY_SHOW_NAV = "showNav";
@@ -45,7 +46,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         const graph = (_c = this.graph) !== null && _c !== void 0 ? _c : app.graph;
         const resolveOrigin = (type) => {
             var _a, _b;
-            var _c, _d, _e, _f, _g, _h, _j;
+            var _c, _d, _e, _f, _g, _h, _j, _k, _l;
             const activeId = active.id;
             const candidates = [];
             for (const input of this.inputs || []) {
@@ -56,21 +57,28 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
                 if (!link)
                     continue;
                 const originId = (_e = link.origin_id) !== null && _e !== void 0 ? _e : link.originNodeId;
-                if (String(originId) !== String(activeId))
+                if (String(originId) === String(activeId)) {
+                    candidates.push(link);
                     continue;
-                candidates.push(link);
+                }
+                if (String(originId) === SUBGRAPH_INPUT_ID) {
+                    const resolved = resolveSubgraphInputSource((graph !== null && graph !== void 0 ? graph : app.graph), Number((_g = (_f = link.origin_slot) !== null && _f !== void 0 ? _f : link.originSlot) !== null && _g !== void 0 ? _g : 0));
+                    if (resolved.some((n) => String(n.id) === String(activeId))) {
+                        candidates.push(link);
+                    }
+                }
             }
             if (!candidates.length)
                 return null;
             const wanted = type == null || type === "*" ? null : type;
-            const exact = (_g = (wanted
-                ? (_f = candidates.find((l) => l.type === wanted)) !== null && _f !== void 0 ? _f : candidates.find((l) => l.type === "*") : candidates[0])) !== null && _g !== void 0 ? _g : candidates[0];
+            const exact = (_j = (wanted
+                ? (_h = candidates.find((l) => l.type === wanted)) !== null && _h !== void 0 ? _h : candidates.find((l) => l.type === "*") : candidates[0])) !== null && _j !== void 0 ? _j : candidates[0];
             if (!exact)
                 return null;
-            const slot = (_h = exact.origin_slot) !== null && _h !== void 0 ? _h : exact.originSlot;
+            const slot = (_k = exact.origin_slot) !== null && _k !== void 0 ? _k : exact.originSlot;
             if (slot == null)
                 return null;
-            return { id: (_j = exact.origin_id) !== null && _j !== void 0 ? _j : exact.originNodeId, slot: Number(slot) };
+            return { id: (_l = exact.origin_id) !== null && _l !== void 0 ? _l : exact.originNodeId, slot: Number(slot) };
         };
         for (const output of this.outputs || []) {
             const links = output === null || output === void 0 ? void 0 : output.links;
@@ -146,9 +154,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         if (enabled.length <= 1)
             return true;
         const names = enabled.map((n) => n.title || "(unnamed)").join(", ");
-        alert(`Only one node may be enabled before linking this controller downstream.\n\n` +
-            `Currently enabled (${enabled.length}): ${names}\n\n` +
-            `Turn off all but one, then connect again.`);
+        showWarning("Only one node may be enabled before linking downstream", `Currently enabled (${enabled.length}): ${names}\nTurn off all but one, then connect again.`);
         return false;
     }
     constructor(title) {

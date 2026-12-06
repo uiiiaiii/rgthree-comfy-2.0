@@ -14,6 +14,7 @@ import type {
 } from "@comfyorg/frontend";
 
 import {app} from "scripts/app.js";
+import {showWarning} from "rgthree/common/toast.js";
 import {RgthreeBaseVirtualNode} from "./base_node.js";
 import {rgthree} from "./rgthree.js";
 import {
@@ -254,7 +255,8 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
     if (canConnect) {
       const nodes = getConnectedInputNodes(this); // We want passthrough nodes, since they will loop.
       if (nodes.includes(inputNode)) {
-        alert(
+        showWarning(
+          "Loop detected",
           `Whoa, whoa, whoa. You've just tried to create a connection that loops back on itself, ` +
             `a situation that could create a time paradox, the results of which could cause a ` +
             `chain reaction that would unravel the very fabric of the space time continuum, ` +
@@ -286,7 +288,8 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
     if (canConnect) {
       const nodes = getConnectedOutputNodes(this); // We want passthrough nodes, since they will loop.
       if (nodes.includes(outputNode)) {
-        alert(
+        showWarning(
+          "Loop detected",
           `Whoa, whoa, whoa. You've just tried to create a connection that loops back on itself, ` +
             `a situation that could create a time paradox, the results of which could cause a ` +
             `chain reaction that would unravel the very fabric of the space time continuum, ` +

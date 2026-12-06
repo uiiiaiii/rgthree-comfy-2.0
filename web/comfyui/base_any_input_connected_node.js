@@ -1,4 +1,5 @@
 import { app } from "../../scripts/app.js";
+import { showWarning } from "../../rgthree/common/toast.js";
 import { RgthreeBaseVirtualNode } from "./base_node.js";
 import { rgthree } from "./rgthree.js";
 import { PassThroughFollowing, addConnectionLayoutSupport, addMenuItem, getConnectedInputNodes, getConnectedInputNodesAndFilterPassThroughs, getConnectedOutputNodes, getConnectedOutputNodesAndFilterPassThroughs, } from "./utils.js";
@@ -142,7 +143,7 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
         if (canConnect) {
             const nodes = getConnectedInputNodes(this);
             if (nodes.includes(inputNode)) {
-                alert(`Whoa, whoa, whoa. You've just tried to create a connection that loops back on itself, ` +
+                showWarning("Loop detected", `Whoa, whoa, whoa. You've just tried to create a connection that loops back on itself, ` +
                     `a situation that could create a time paradox, the results of which could cause a ` +
                     `chain reaction that would unravel the very fabric of the space time continuum, ` +
                     `and destroy the entire universe!`);
@@ -159,7 +160,7 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
         if (canConnect) {
             const nodes = getConnectedOutputNodes(this);
             if (nodes.includes(outputNode)) {
-                alert(`Whoa, whoa, whoa. You've just tried to create a connection that loops back on itself, ` +
+                showWarning("Loop detected", `Whoa, whoa, whoa. You've just tried to create a connection that loops back on itself, ` +
                     `a situation that could create a time paradox, the results of which could cause a ` +
                     `chain reaction that would unravel the very fabric of the space time continuum, ` +
                     `and destroy the entire universe!`);

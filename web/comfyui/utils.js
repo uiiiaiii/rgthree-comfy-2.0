@@ -145,15 +145,7 @@ export function addConnectionLayoutSupport(node, app, options = [
             (_a = node.graph) === null || _a === void 0 ? void 0 : _a.setDirtyCanvas(true, true);
         },
     });
-    node.prototype.getConnectionPos = function (isInput, slotNumber, out) {
-        return getConnectionPosForLayout(this, isInput, slotNumber, out);
-    };
-    node.prototype.getInputPos = function (slotNumber) {
-        return getConnectionPosForLayout(this, true, slotNumber, [0, 0]);
-    };
-    node.prototype.getOutputPos = function (slotNumber) {
-        return getConnectionPosForLayout(this, false, slotNumber, [0, 0]);
-    };
+    installConnectionLayoutPatches(node);
 }
 export function setConnectionsLayout(node, newLayout) {
     var _a;
@@ -166,6 +158,75 @@ export function setConnectionsLayout(node, newLayout) {
     }
     node.properties = node.properties || {};
     node.properties["connections_layout"] = newLayout;
+}
+function isVueNodesMode() {
+    var _a;
+    return !!((_a = globalThis.LiteGraph) === null || _a === void 0 ? void 0 : _a.vueNodesMode);
+}
+function applyLayoutDirection(node) {
+    var _a;
+    const props = node.properties || {};
+    const layout = (props["connections_layout"] ||
+        node.defaultConnectionsLayout ||
+        ["Left", "Right"]);
+    if (!!((_a = node.flags) === null || _a === void 0 ? void 0 : _a.collapsed)) {
+        return;
+    }
+    for (const isInput of [true, false]) {
+        const side = layout[isInput ? 0 : 1];
+        const data = side ? LAYOUT_LABEL_TO_DATA[side] : undefined;
+        if (!data)
+            continue;
+        const slots = (node[isInput ? "inputs" : "outputs"] || []);
+        for (const slot of slots) {
+            if (slot)
+                slot.dir = data[0];
+        }
+    }
+}
+let connectionLayoutPatched = false;
+function installConnectionLayoutPatches(cctor) {
+    var _a;
+    var _b;
+    if (connectionLayoutPatched)
+        return;
+    const proto = (_b = (_a = globalThis.LGraphNode) === null || _a === void 0 ? void 0 : _a.prototype) !== null && _b !== void 0 ? _b : Object.getPrototypeOf(cctor.prototype);
+    if (!proto)
+        return;
+    connectionLayoutPatched = true;
+    const baseGetConnectionPos = proto.getConnectionPos;
+    const baseGetInputPos = proto.getInputPos;
+    const baseGetOutputPos = proto.getOutputPos;
+    proto.getConnectionPos = function (isInput, slotNumber, out) {
+        if (isVueNodesMode()) {
+            applyLayoutDirection(this);
+            if (baseGetConnectionPos) {
+                const pos = baseGetConnectionPos.call(this, isInput, slotNumber, out);
+                if (pos)
+                    return pos;
+            }
+            return out !== null && out !== void 0 ? out : [0, 0];
+        }
+        return getConnectionPosForLayout(this, isInput, slotNumber, out);
+    };
+    proto.getInputPos = function (slotNumber) {
+        if (isVueNodesMode()) {
+            applyLayoutDirection(this);
+            if (baseGetInputPos)
+                return baseGetInputPos.call(this, slotNumber);
+            return this.pos;
+        }
+        return getConnectionPosForLayout(this, true, slotNumber, [0, 0]);
+    };
+    proto.getOutputPos = function (slotNumber) {
+        if (isVueNodesMode()) {
+            applyLayoutDirection(this);
+            if (baseGetOutputPos)
+                return baseGetOutputPos.call(this, slotNumber);
+            return this.pos;
+        }
+        return getConnectionPosForLayout(this, false, slotNumber, [0, 0]);
+    };
 }
 export function setConnectionsCollapse(node, collapseConnections = null) {
     node.properties = node.properties || {};
@@ -338,6 +399,64 @@ export function getConnectedOutputNodes(startNode, currentNode, slot, passThroug
 export function getConnectedOutputNodesAndFilterPassThroughs(startNode, currentNode, slot, passThroughFollowing = PassThroughFollowing.ALL) {
     return filterOutPassthroughNodes(getConnectedNodesInfo(startNode, IoDirection.OUTPUT, currentNode, slot, passThroughFollowing), passThroughFollowing).map((n) => n.node);
 }
+export const SUBGRAPH_INPUT_ID = "-10";
+function isSubgraphInputId(id) {
+    return id != null && String(id) === SUBGRAPH_INPUT_ID;
+}
+function walkGraph(graph, callback, seen = new Set()) {
+    var _a;
+    if (!graph || seen.has(graph))
+        return;
+    seen.add(graph);
+    for (const node of ((_a = graph.nodes) !== null && _a !== void 0 ? _a : [])) {
+        if (callback(node, graph) === true)
+            return;
+        if (node.subgraph) {
+            walkGraph(node.subgraph, callback, seen);
+        }
+    }
+}
+function findSubgraphHost(subgraph, rootGraph) {
+    let found = null;
+    walkGraph(rootGraph, (node, graph) => {
+        if (node.subgraph === subgraph) {
+            found = { host: node, parentGraph: graph };
+            return true;
+        }
+        return false;
+    });
+    return found;
+}
+export function resolveSubgraphInputSource(graph, slotIndex) {
+    var _a, _b, _c, _d, _e;
+    var _f, _g, _h, _j, _k;
+    let currentGraph = graph;
+    let currentSlot = slotIndex;
+    for (let depth = 0; depth < 16; depth++) {
+        const subgraph = currentGraph;
+        if (!(subgraph === null || subgraph === void 0 ? void 0 : subgraph.inputNode))
+            break;
+        const rootGraph = (_f = subgraph.rootGraph) !== null && _f !== void 0 ? _f : app.graph;
+        const found = findSubgraphHost(subgraph, rootGraph);
+        if (!found)
+            break;
+        const { host, parentGraph } = found;
+        const hostInput = ((_g = host.inputs) !== null && _g !== void 0 ? _g : [])[currentSlot];
+        if ((hostInput === null || hostInput === void 0 ? void 0 : hostInput.link) == null)
+            break;
+        const parentLink = (_j = (_h = (_b = (_a = parentGraph.links) === null || _a === void 0 ? void 0 : _a.get) === null || _b === void 0 ? void 0 : _b.call(_a, hostInput.link)) !== null && _h !== void 0 ? _h : (_c = parentGraph.links) === null || _c === void 0 ? void 0 : _c[hostInput.link]) !== null && _j !== void 0 ? _j : null;
+        if (!parentLink)
+            break;
+        if (isSubgraphInputId(parentLink.origin_id) && parentGraph.inputNode) {
+            currentGraph = parentGraph;
+            currentSlot = parentLink.origin_slot;
+            continue;
+        }
+        const upstream = (_k = (_e = (_d = parentGraph).getNodeById) === null || _e === void 0 ? void 0 : _e.call(_d, parentLink.origin_id)) !== null && _k !== void 0 ? _k : null;
+        return upstream ? [upstream] : [];
+    }
+    return [];
+}
 export function getConnectedNodesInfo(startNode, dir = IoDirection.INPUT, currentNode, slot, passThroughFollowing = PassThroughFollowing.ALL, originTravelFromSlot) {
     var _a, _b, _c, _d, _e, _f;
     var _g, _h;
@@ -375,9 +494,16 @@ export function getConnectedNodesInfo(startNode, dir = IoDirection.INPUT, curren
             const connectedId = dir == IoDirection.OUTPUT ? link.target_id : link.origin_id;
             const travelToSlot = dir == IoDirection.OUTPUT ? link.target_slot : link.origin_slot;
             originTravelFromSlot = originTravelFromSlot != null ? originTravelFromSlot : travelFromSlot;
+            if (dir == IoDirection.INPUT && isSubgraphInputId(connectedId)) {
+                for (const upstream of resolveSubgraphInputSource(graph, travelToSlot)) {
+                    if (!rootNodes.some((n) => n.node == upstream)) {
+                        rootNodes.push({ node: upstream, travelFromSlot, travelToSlot, originTravelFromSlot });
+                    }
+                }
+                continue;
+            }
             const originNode = graph.getNodeById(connectedId);
-            if (!link) {
-                console.error("No connected node found... weird");
+            if (!originNode) {
                 continue;
             }
             if (rootNodes.some((n) => n.node == originNode)) {

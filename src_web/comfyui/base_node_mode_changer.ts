@@ -3,11 +3,17 @@ import {app} from "scripts/app.js";
 
 import {BaseAnyInputConnectedNode} from "./base_any_input_connected_node.js";
 import {createNodeModeToggleRowWidget} from "./node_mode_toggle_row.js";
-import {PassThroughFollowing, getConnectedInputNodesAndFilterPassThroughs} from "./utils.js";
+import {
+  PassThroughFollowing,
+  SUBGRAPH_INPUT_ID,
+  getConnectedInputNodesAndFilterPassThroughs,
+  resolveSubgraphInputSource,
+} from "./utils.js";
 import {NodeTypesString} from "./constants.js";
 import {rgthree} from "./rgthree.js";
 import {watchGraphChanges} from "./utils_graph_change.js";
 import {wait} from "rgthree/common/shared_utils.js";
+import {showWarning} from "rgthree/common/toast.js";
 
 const PROPERTY_MATCH_COLORS = "matchColors";
 const PROPERTY_MATCH_TITLE = "matchTitle";
@@ -84,8 +90,22 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
           null;
         if (!link) continue;
         const originId = link.origin_id ?? (link as any).originNodeId;
-        if (String(originId) !== String(activeId)) continue;
-        candidates.push(link);
+        if (String(originId) === String(activeId)) {
+          candidates.push(link);
+          continue;
+        }
+        // The input may arrive through a subgraph interface, where the link's origin is the
+        // virtual I/O node rather than the real node. Follow the interface outward to see
+        // whether `active` is what feeds it.
+        if (String(originId) === SUBGRAPH_INPUT_ID) {
+          const resolved = resolveSubgraphInputSource(
+            (graph ?? app.graph) as any,
+            Number(link.origin_slot ?? (link as any).originSlot ?? 0),
+          );
+          if (resolved.some((n) => String((n as any).id) === String(activeId))) {
+            candidates.push(link);
+          }
+        }
       }
       if (!candidates.length) return null;
       // The controller's own slots are "*", so the wanted type comes from the
@@ -100,6 +120,10 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
       if (!exact) return null;
       const slot = exact.origin_slot ?? (exact as any).originSlot;
       if (slot == null) return null;
+      // Keep the link's own origin. When the input comes through a subgraph interface that
+      // origin is the interface itself, which is exactly what the downstream node should
+      // read from: the interface already carries the parent graph's data and resolves inside
+      // this graph, unlike a parent-graph node id.
       return {id: exact.origin_id ?? (exact as any).originNodeId, slot: Number(slot)};
     };
 
@@ -172,10 +196,9 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     const enabled = this.getEnabledTargets();
     if (enabled.length <= 1) return true;
     const names = enabled.map((n) => n.title || "(unnamed)").join(", ");
-    alert(
-      `Only one node may be enabled before linking this controller downstream.\n\n` +
-        `Currently enabled (${enabled.length}): ${names}\n\n` +
-        `Turn off all but one, then connect again.`,
+    showWarning(
+      "Only one node may be enabled before linking downstream",
+      `Currently enabled (${enabled.length}): ${names}\nTurn off all but one, then connect again.`,
     );
     return false;
   }

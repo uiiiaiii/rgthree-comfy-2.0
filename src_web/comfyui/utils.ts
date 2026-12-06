@@ -236,21 +236,9 @@ export function addConnectionLayoutSupport(
     },
   });
 
-  // [🤮] This is deprecated in a https://github.com/Comfy-Org/litegraph.js/pull/716 @v0.9.9 and
-  // replaced by getInputPos and getOutputPos conveniently added below.
-  node.prototype.getConnectionPos = function (isInput: boolean, slotNumber: number, out: Point) {
-    // Purposefully do not need to call the old one.
-    return getConnectionPosForLayout(this, isInput, slotNumber, out);
-  };
-  node.prototype.getInputPos = function (slotNumber: number): Point {
-    // Purposefully do not need to call the existing one because we're overriding.
-    return getConnectionPosForLayout(this, true, slotNumber, [0, 0]);
-  };
-  node.prototype.getOutputPos = function (slotNumber: number): Point {
-    // Purposefully do not need to call the existing one because we're overriding.
-    return getConnectionPosForLayout(this, false, slotNumber, [0, 0]);
-  };
+  installConnectionLayoutPatches(node);
 }
+
 
 export function setConnectionsLayout(node: TLGraphNode, newLayout: [string, string]) {
   newLayout = newLayout || (node as any).defaultConnectionsLayout || ["Left", "Right"];
@@ -264,6 +252,112 @@ export function setConnectionsLayout(node: TLGraphNode, newLayout: [string, stri
   }
   node.properties = node.properties || {};
   node.properties["connections_layout"] = newLayout;
+}
+
+/** True when the Vue (Nodes 2.0) renderer is active. */
+function isVueNodesMode(): boolean {
+  return !!(globalThis as any).LiteGraph?.vueNodesMode;
+}
+
+/**
+ * Pushes the node's configured `connections_layout` onto every slot's `dir`.
+ *
+ * `dir` decides which side a link leaves from and how its curve is drawn. That part of the
+ * layout feature stays meaningful when the platform owns slot geometry, so it is still
+ * applied — every renderer honours it.
+ */
+function applyLayoutDirection(node: TLGraphNode) {
+  const props = node.properties || {};
+  const layout = (props["connections_layout"] ||
+    (node as any).defaultConnectionsLayout ||
+    ["Left", "Right"]) as [string, string];
+  if (!!(node.flags as any)?.collapsed) {
+    return;
+  }
+
+  for (const isInput of [true, false]) {
+    const side = layout[isInput ? 0 : 1];
+    const data = side ? LAYOUT_LABEL_TO_DATA[side] : undefined;
+    if (!data) continue;
+    const slots = ((node as any)[isInput ? "inputs" : "outputs"] || []) as any[];
+    for (const slot of slots) {
+      if (slot) slot.dir = data[0];
+    }
+  }
+}
+
+/**
+ * Installs the slot-position overrides once, for every node class.
+ *
+ * Historically these three methods were replaced outright with canvas-space maths built on
+ * `node.size`. Under Nodes 2.0 that is wrong: `size` is the size that was *requested* and
+ * rendering never updates it, while the node's real on-screen footprint comes from
+ * `getBounding()`. A node whose rendered width differs from `size` therefore had its slot
+ * anchors placed inside its own body — links curved back before reaching them, and inside a
+ * subgraph the drifting geometry could paint a second copy of the same link.
+ *
+ * See https://docs.comfy.org/custom-nodes/js/node-geometry-migration — "Use rendered bounds
+ * when you need the node's actual on-screen footprint."
+ *
+ * So under the Vue renderer we defer to the implementation LiteGraph ships and only push
+ * `dir`; under the legacy canvas renderer the original maths is kept as-is, since the
+ * top/bottom and inverted layouts depend on it.
+ */
+let connectionLayoutPatched = false;
+function installConnectionLayoutPatches(cctor: LGraphNodeConstructor) {
+  if (connectionLayoutPatched) return;
+  // The class handed in extends the platform's LGraphNode, so its prototype chain gives us
+  // the very prototype every node instance shares.
+  const proto: any =
+    (globalThis as any).LGraphNode?.prototype ??
+    (Object.getPrototypeOf(cctor.prototype) as any);
+  if (!proto) return;
+  connectionLayoutPatched = true;
+
+  const baseGetConnectionPos = proto.getConnectionPos as
+    | ((this: TLGraphNode, isInput: boolean, slotNumber: number, out?: Point) => Point)
+    | undefined;
+  const baseGetInputPos = proto.getInputPos as
+    | ((this: TLGraphNode, slotNumber: number) => Point)
+    | undefined;
+  const baseGetOutputPos = proto.getOutputPos as
+    | ((this: TLGraphNode, slotNumber: number) => Point)
+    | undefined;
+
+  proto.getConnectionPos = function (
+    this: TLGraphNode,
+    isInput: boolean,
+    slotNumber: number,
+    out?: Point,
+  ): Point {
+    if (isVueNodesMode()) {
+      applyLayoutDirection(this);
+      if (baseGetConnectionPos) {
+        const pos = baseGetConnectionPos.call(this, isInput, slotNumber, out);
+        if (pos) return pos;
+      }
+      return out ?? [0, 0];
+    }
+    return getConnectionPosForLayout(this, isInput, slotNumber, out!);
+  };
+
+  proto.getInputPos = function (this: TLGraphNode, slotNumber: number): Point {
+    if (isVueNodesMode()) {
+      applyLayoutDirection(this);
+      if (baseGetInputPos) return baseGetInputPos.call(this, slotNumber);
+      return this.pos;
+    }
+    return getConnectionPosForLayout(this, true, slotNumber, [0, 0]);
+  };
+
+  proto.getOutputPos = function (this: TLGraphNode, slotNumber: number): Point {
+    if (isVueNodesMode()) {
+      applyLayoutDirection(this);
+      if (baseGetOutputPos) return baseGetOutputPos.call(this, slotNumber);
+      return this.pos;
+    }
+    return getConnectionPosForLayout(this, false, slotNumber, [0, 0]);
+  };
 }
 
 /** Allows collapsing of connections into one. Pretty unusable, unless you're the muter. */
@@ -541,6 +635,104 @@ export type ConnectedNodeInfo = {
   originTravelFromSlot: number;
 };
 
+/**
+ * A subgraph's virtual input node id.
+ *
+ * ComfyUI exposes these boundary sentinels as branded string ids (`'-10'` / `'-20'`) while
+ * raw litegraph still hands back the legacy numbers, so always compare in string form.
+ * See https://docs.comfy.org/custom-nodes/js/node-id-migration
+ */
+export const SUBGRAPH_INPUT_ID = "-10";
+/** True when a link origin refers to a subgraph's virtual input node rather than a node. */
+function isSubgraphInputId(id: LinkId | string | number | null | undefined): boolean {
+  return id != null && String(id) === SUBGRAPH_INPUT_ID;
+}
+
+/**
+ * Walks a graph and its nested subgraphs, calling back on every node.
+ *
+ * Follows the shape the official docs recommend: a subgraph is itself an `LGraph` reached
+ * through `node.subgraph`, so the tree is walked rather than guessed at.
+ * See https://docs.comfy.org/custom-nodes/js/subgraphs
+ */
+function walkGraph(
+  graph: any,
+  callback: (node: TLGraphNode, graph: any) => boolean | void,
+  seen = new Set<any>(),
+) {
+  if (!graph || seen.has(graph)) return;
+  seen.add(graph);
+  for (const node of ((graph as any).nodes ?? []) as TLGraphNode[]) {
+    if (callback(node, graph) === true) return;
+    if ((node as any).subgraph) {
+      walkGraph((node as any).subgraph, callback, seen);
+    }
+  }
+}
+
+/**
+ * Finds the `SubgraphNode` hosting a subgraph, plus the graph that host lives in.
+ *
+ * A subgraph keeps no back-reference to its host, so the graph tree has to be searched.
+ */
+function findSubgraphHost(
+  subgraph: any,
+  rootGraph: any,
+): {host: TLGraphNode; parentGraph: any} | null {
+  let found: {host: TLGraphNode; parentGraph: any} | null = null;
+  walkGraph(rootGraph, (node, graph) => {
+    if ((node as any).subgraph === subgraph) {
+      found = {host: node, parentGraph: graph};
+      return true;
+    }
+    return false;
+  });
+  return found;
+}
+
+/**
+ * Resolves a subgraph input interface to the node in the parent graph that feeds it.
+ *
+ * A subgraph input is the "origin" side of a link, so for a controller reading from the
+ * interface the meaningful target sits upstream of the subgraph boundary. Nested subgraphs
+ * are followed outward so the caller always receives a node that can actually be toggled.
+ */
+export function resolveSubgraphInputSource(graph: any, slotIndex: number): TLGraphNode[] {
+  let currentGraph: any = graph;
+  let currentSlot = slotIndex;
+
+  for (let depth = 0; depth < 16; depth++) {
+    const subgraph: any = currentGraph;
+    if (!subgraph?.inputNode) break;
+
+    const rootGraph = subgraph.rootGraph ?? app.graph;
+    const found = findSubgraphHost(subgraph, rootGraph);
+    if (!found) break;
+
+    const {host, parentGraph} = found;
+    const hostInput = (host.inputs ?? [])[currentSlot] as INodeInputSlot | undefined;
+    if (hostInput?.link == null) break;
+
+    const parentLink: LLink | null =
+      (parentGraph as any).links?.get?.(hostInput.link) ??
+      (parentGraph as any).links?.[hostInput.link] ??
+      null;
+    if (!parentLink) break;
+
+    // The parent side may itself be another subgraph interface (nested subgraphs).
+    if (isSubgraphInputId(parentLink.origin_id) && (parentGraph as any).inputNode) {
+      currentGraph = parentGraph;
+      currentSlot = parentLink.origin_slot;
+      continue;
+    }
+
+    const upstream = (parentGraph as any).getNodeById?.(parentLink.origin_id) ?? null;
+    return upstream ? [upstream] : [];
+  }
+
+  return [];
+}
+
 export function getConnectedNodesInfo(
   startNode: TLGraphNode,
   dir = IoDirection.INPUT,
@@ -581,9 +773,24 @@ export function getConnectedNodesInfo(
       const connectedId = dir == IoDirection.OUTPUT ? link.target_id : link.origin_id;
       const travelToSlot = dir == IoDirection.OUTPUT ? link.target_slot : link.origin_slot;
       originTravelFromSlot = originTravelFromSlot != null ? originTravelFromSlot : travelFromSlot;
-      const originNode: TLGraphNode = graph.getNodeById(connectedId)!;
-      if (!link) {
-        console.error("No connected node found... weird");
+
+      // A subgraph's virtual input node is never registered in the graph's node map, so
+      // `getNodeById` cannot resolve it. Treat the interface as a reroute across the graph
+      // boundary and continue outward, so callers receive the node that actually feeds it
+      // instead of a hole in the list.
+      if (dir == IoDirection.INPUT && isSubgraphInputId(connectedId)) {
+        for (const upstream of resolveSubgraphInputSource(graph, travelToSlot)) {
+          if (!rootNodes.some((n) => n.node == upstream)) {
+            rootNodes.push({node: upstream, travelFromSlot, travelToSlot, originTravelFromSlot});
+          }
+        }
+        continue;
+      }
+
+      const originNode: TLGraphNode | null = graph.getNodeById(connectedId);
+      if (!originNode) {
+        // Anything else that has no node behind it (a stale link, or a boundary sentinel
+        // we do not traverse from) is dropped rather than allowed to poison the result.
         continue;
       }
       if (rootNodes.some((n) => n.node == originNode)) {
