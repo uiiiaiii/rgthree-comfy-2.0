@@ -12,9 +12,11 @@ import {RgthreeBaseVirtualNode} from "./base_node.js";
 import {rgthree} from "./rgthree.js";
 import {NodeTypesString} from "./constants.js";
 import {SERVICE as FAST_GROUPS_SERVICE} from "./services/fast_groups_service.js";
-import { ROW_MARK } from "./node_mode_toggle_row.js";
 import { changeModeOfNodes, getGroupNodes } from "./utils.js";
-
+import {syncNavArrows} from "./nav_support.js";
+import {drawNavArrow, isOnNavArrow} from "./node_mode_toggle_row.js";
+import {scheduleNavButton} from "./nav_button.js";
+import {watchNodeMode} from "./mode_watch.js";
 const PROPERTY_SORT = "sort";
 const PROPERTY_SORT_CUSTOM_ALPHA = "customSortAlphabet";
 const PROPERTY_MATCH_COLORS = "matchColors";
@@ -40,8 +42,6 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
   readonly modeOn: number = LiteGraph.ALWAYS;
   readonly modeOff: number = LiteGraph.NEVER;
 
-  private debouncerTempWidth: number = 0;
-  tempSize: Point | null = null;
 
   // We don't need to serizalize since we'll just be checking group data on startup anyway
   override serialize_widgets = false;
@@ -82,6 +82,7 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
 
   constructor(title = FastGroupsMuter.title) {
     super(title);
+    this.installArrowOverlay();
     this.properties[PROPERTY_MATCH_COLORS] = "";
     this.properties[PROPERTY_MATCH_TITLE] = "";
     this.properties[PROPERTY_SHOW_NAV] = true;
@@ -122,6 +123,14 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
       }
       return result;
     };
+  }
+
+  override configure(info: any): void {
+    super.configure(info);
+    // Same reasoning as the per-node controller: build before first paint, and again in a
+    // microtask so groups added later in the same synchronous load are picked up too.
+    this.refreshWidgets();
+    queueMicrotask(() => this.refreshWidgets());
   }
 
   override onAdded(graph: TLGraph): void {
@@ -239,21 +248,27 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
         (w) => (w as FastGroupsToggleRowWidget).fastGroupKey === groupKey,
       ) as FastGroupsToggleRowWidget;
       if (!widget) {
-        this.tempSize = [...this.size] as Size;
         widget = createFastGroupsToggleRowWidget(group, this, groupKey);
-        this.setSize(this.computeSize());
+        // Only the height changes when a row is added; see the node controller for why the
+        // width must be left to the user and the platform's persisted `size`.
+        const needed = this.computeSize();
+        this.setSize([this.size[0], Math.max(this.size[1], needed[1])]);
         isDirty = true;
       }
       widget.group = group;
-      if (widget.label != widgetLabel) {
-        widget.label = widgetLabel;
+      if (widget.name != widgetLabel) {
+        widget.name = widgetLabel;
         isDirty = true;
       }
       if (
         group.rgthree_hasAnyActiveNode != null &&
-        widget.toggled != group.rgthree_hasAnyActiveNode
+        widget.value != group.rgthree_hasAnyActiveNode
       ) {
-        widget.toggled = group.rgthree_hasAnyActiveNode;
+        // A linked row is driven by its upstream value, so mirroring the group's state
+        // into it would fight the link. Local rows keep tracking the group.
+        if (!widget.isDrivenByLink?.()) {
+          widget.value = group.rgthree_hasAnyActiveNode;
+        }
         isDirty = true;
       }
       if (this.widgets[index] !== widget) {
@@ -261,10 +276,8 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
         this.widgets.splice(index, 0, this.widgets.splice(oldIndex, 1)[0]!);
         isDirty = true;
       }
-      // Only touch the DOM when this row actually changed. Calling updateView()
-      // unconditionally made every poll pass repaint all rows.
+      // Native widgets repaint themselves; nothing to touch here.
       if (isDirty) {
-        widget.element?.rgthreeApi?.updateView();
         this.setDirtyCanvas(true, false);
       }
       index++;
@@ -275,52 +288,78 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
     while ((this.widgets || [])[index]) {
       this.removeWidget(index);
     }
+
+    // Re-apply the Nodes 2.0 arrows; the classic canvas draws its own.
+    syncNavArrows(this, !!this.properties?.[PROPERTY_SHOW_NAV]);
   }
 
+  /**
+   * Intercepts clicks on an arrow before the row's own toggle handler sees them.
+   *
+   * Returning `true` for a hit stops the widget underneath from also toggling — the arrow and
+   * the switch share a row, and one click must do exactly one thing.
+   *
+   * Uses `onPointerDown` rather than `onMouseDown` because the latter's inherited signature
+   * does not match what the platform calls it with on this node type.
+   */
+  onPointerDown(pointer: any, node: any, canvas: any): boolean {
+    if (!this.properties?.[PROPERTY_SHOW_NAV]) {
+      return false;
+    }
+
+    const graphMouse = canvas?.graph_mouse;
+    if (!Array.isArray(graphMouse) || graphMouse.length < 2) {
+      return false;
+    }
+
+    const nodePos = node?.pos ?? [0, 0];
+    const pos: [number, number] = [
+      graphMouse[0] - nodePos[0],
+      graphMouse[1] - nodePos[1],
+    ];
+    const width = node?.size?.[0] ?? this.size[0];
+    const height = (globalThis as any).LiteGraph?.NODE_WIDGET_HEIGHT ?? 20;
+
+    for (const row of this.widgets ?? []) {
+      const widget = row as any;
+      if (!(widget.nodeKey ?? widget.fastGroupKey)) continue;
+      const top = typeof widget.last_y === "number" ? widget.last_y : null;
+      if (top == null) continue;
+      if (!isOnNavArrow(pos, width, top, height)) continue;
+      widget.jumpToTarget?.();
+      return true;
+    }
+    return false;
+  }
+
+  /** Reports only the space the content needs; see `BaseAnyInputConnectedNode.computeSize`. */
   override computeSize(out?: Point) {
-    let size = super.computeSize(out) as [number, number];
-    if (this.tempSize) {
-      size[0] = Math.max(this.tempSize[0], size[0]);
-      // We sometimes get repeated calls to compute size, so debounce before clearing.
-      this.debouncerTempWidth && clearTimeout(this.debouncerTempWidth);
-      this.debouncerTempWidth = setTimeout(() => {
-        this.tempSize = null;
-      }, 32);
-    }
-    // Preserve a taller, user-resized node. Without this, computeSize returns just
-    // the content height and the node snaps back to its default size on reload.
-    if (!this.flags?.collapsed) {
-      size[1] = Math.max(size[1], this.size?.[1] ?? 0);
-    }
-    setTimeout(() => {
-      this.graph?.setDirtyCanvas(true, true);
-    }, 16);
-    return size;
+    return super.computeSize(out) as [number, number];
   }
 
   override async handleAction(action: string) {
     if (action === "Mute all" || action === "Bypass all") {
       const alwaysOne = this.properties?.[PROPERTY_RESTRICTION] === "always one";
       for (const [index, widget] of this.widgets.entries()) {
-        (widget as any)?.element?.rgthreeApi?.doModeChange(alwaysOne && !index ? true : false, true);
+        (widget as any)?.doModeChange?.(alwaysOne && !index ? true : false, true);
       }
     } else if (action === "Enable all") {
       const onlyOne = this.getPropString(PROPERTY_RESTRICTION,'').includes(" one");
       for (const [index, widget] of this.widgets.entries()) {
-        (widget as any)?.element?.rgthreeApi?.doModeChange(onlyOne && index > 0 ? false : true, true);
+        (widget as any)?.doModeChange?.(onlyOne && index > 0 ? false : true, true);
       }
     } else if (action === "Toggle all") {
       const onlyOne = this.getPropString(PROPERTY_RESTRICTION,'').includes(" one");
       let foundOne = false;
       for (const [index, widget] of this.widgets.entries()) {
         // If you have only one, then we'll stop at the first.
-        let newValue: boolean = onlyOne && foundOne ? false : !(widget as any).element?.rgthreeApi?.toggled;
+        let newValue: boolean = onlyOne && foundOne ? false : !(widget as any).value;
         foundOne = foundOne || newValue;
-        (widget as any)?.element?.rgthreeApi?.doModeChange(newValue, true);
+        (widget as any)?.doModeChange?.(newValue, true);
       }
       // And if you have always one, then we'll flip the last
       if (!foundOne && this.properties?.[PROPERTY_RESTRICTION] === "always one") {
-        (this.widgets[this.widgets.length - 1] as any)?.element?.rgthreeApi?.doModeChange(true, true);
+        (this.widgets[this.widgets.length - 1] as any)?.doModeChange?.(true, true);
       }
     }
   }
@@ -398,6 +437,38 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
         </li>
       </ul>`;
   }
+
+
+  /**
+   * Draws the rows' arrows after the platform has drawn the widgets.
+   *
+   * The canvas paints a node's widgets *after* `onDrawForeground`, so drawing there would put
+   * the arrow under the pill. Wrapping `drawWidgets` is the only place that runs after the
+   * widgets are on screen. Nodes 2.0 paints rows as DOM and never reaches this, so the arrow
+   * there is an element instead (`nav_button.ts`).
+   */
+  private installArrowOverlay() {
+    const base = this.drawWidgets?.bind(this);
+    if (!base) {
+      return;
+    }
+    (this as any).drawWidgets = (ctx: CanvasRenderingContext2D, options: any) => {
+      base(ctx, options);
+      if (!this.properties?.[PROPERTY_SHOW_NAV] || (globalThis as any).LiteGraph?.vueNodesMode) {
+        return;
+      }
+      const width = this.size[0];
+      const height = (globalThis as any).LiteGraph?.NODE_WIDGET_HEIGHT ?? 20;
+      for (const row of this.widgets ?? []) {
+        const widget = row as any;
+        if (!(widget.nodeKey ?? widget.fastGroupKey)) continue;
+        const top = typeof widget.last_y === "number" ? widget.last_y : null;
+        if (top == null) continue;
+        drawNavArrow(ctx, widget, width, top, height);
+      }
+    };
+  }
+
 }
 
 /**
@@ -427,266 +498,169 @@ export class FastGroupsMuter extends BaseFastGroupsModeChanger {
  */
 type FastGroupsToggleRowWidget = any;
 
+/**
+ * Centres the canvas on `group`.
+ *
+ * A row stands for a whole group rather than one node, so there is no single node to jump to;
+ * centring on the group's bounding box is the equivalent move. Shared by the DOM row and the
+ * classic canvas row.
+ */
+function jumpToGroup(node: any, group: LGraphGroup | undefined): void {
+  const canvas: any = node?.graph?.canvas ?? (globalThis as any).app?.canvas;
+  const bounds = group?._bounding as unknown as number[] | undefined;
+  if (!canvas?.ds || !bounds || bounds.length < 4) {
+    return;
+  }
+
+  const [x, y, width, height] = bounds as number[];
+  if (![x, y, width, height].every((n) => Number.isFinite(n))) {
+    return;
+  }
+
+  const scale = canvas.ds.scale ?? 1;
+  canvas.ds.offset = [
+    canvas.canvas.width / (2 * scale) - (x! + width! / 2),
+    canvas.canvas.height / (2 * scale) - (y! + height! / 2),
+  ];
+  canvas.setDirty?.(true, true);
+}
+
 function createFastGroupsToggleRowWidget(
   group: LGraphGroup,
   node: BaseFastGroupsModeChanger,
   fastGroupKey: string,
-): FastGroupsToggleRowWidget {
-  const element = document.createElement("div");
-  element.classList.add(ROW_MARK);
-  Object.assign(element.style, {
-    display: "flex",
-    alignItems: "center",
-    boxSizing: "border-box",
-    width: "100%",
-    height: "24px",
-    flex: "0 0 auto",
-    userSelect: "none",
-    cursor: "pointer",
-  });
-  element.addEventListener("pointerdown", (event) => event.stopPropagation());
-  element.addEventListener("dblclick", (event) => event.stopPropagation());
+): FastGroupsToggleRowWidget {  // Native `toggle` widget: ComfyUI's own BooleanWidget draws it, and pairing it with a
+  // BOOLEAN input slot makes the switch a real socket — linkable, and promotable to a
+  // subgraph parameter. A hand-built DOM row can do neither.
+  const label = `Enable ${group.title}`;
 
-  // Row capsule matches native 2.0 input geometry exactly: h-6 (24px), rounded-md
-  // (6px), flush with the widget grid cell (grid provides the 12px edge padding
-  // and 4px row gap). Fixed heights keep stretching from fattening rows. The
-  // default surface is the Vue input token; updateView swaps to the LiteGraph
-  // palette when mounted on the classic canvas.
-  const bar = document.createElement("div");
-  Object.assign(bar.style, {
-    display: "flex",
-    alignItems: "center",
-    gap: "8px",
-    boxSizing: "border-box",
-    flex: "1 1 auto",
-    minWidth: "0",
-    width: "100%",
-    height: "24px",
-    padding: "0 8px",
-    borderRadius: "6px",
-    background: "var(--input, #313235)",
-    color: "var(--foreground, #eee)",
-    font: "12px Arial",
-    cursor: "pointer",
-  });
+  const widget: any = node.addWidget(
+    "toggle",
+    label,
+    group.rgthree_hasAnyActiveNode ?? false,
+    (value: boolean) => {
+      // User click only; programmatic writes set `.value` directly.
+      widget.doModeChange(value);
+    },
+    // Mirrors ComfyUI's own `useBooleanWidget`: no label_on/label_off, so each renderer
+    // draws its native appearance.
+    {serialize: false},
+  );
 
-  const labelEl = document.createElement("span");
-  Object.assign(labelEl.style, {
-    flex: "1",
-    minWidth: "0",
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-    whiteSpace: "nowrap",
-    // Must accept clicks so the whole row is a hit area.
-    pointerEvents: "auto",
-  });
-
-  // Toggle is a readable inset pill (segmented-control feel) so the state is
-  // obvious on the lighter 2.0 surface instead of a near-invisible dot. Width is
-  // locked because "yes"/"no" differ in width and used to resize the pill.
-  const toggleEl = document.createElement("button");
-  toggleEl.type = "button";
-  Object.assign(toggleEl.style, {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: "6px",
-    width: "52px",
-    minWidth: "52px",
-    maxWidth: "52px",
-    height: "18px",
-    minHeight: "18px",
-    maxHeight: "18px",
-    flex: "0 0 52px",
-    padding: "0",
-    boxSizing: "border-box",
-    borderRadius: "999px",
-    border: "1px solid transparent",
-    background: "transparent",
-    cursor: "pointer",
-    font: "11px Arial",
-    transition: "filter .12s ease",
-  });
-  const toggleText = document.createElement("span");
-  toggleText.style.pointerEvents = "none";
-  const toggleDot = document.createElement("span");
-  Object.assign(toggleDot.style, {
-    width: "10px",
-    height: "10px",
-    borderRadius: "50%",
-    flex: "0 0 auto",
-    pointerEvents: "none",
-    transition: "background .12s ease",
-  });
-  toggleEl.append(toggleText, toggleDot);
-
-  const navEl = document.createElement("button");
-  navEl.type = "button";
-  navEl.textContent = "➜";
-  navEl.title = "Go to group";
-  Object.assign(navEl.style, {
-    width: "18px",
-    height: "18px",
-    padding: "0 0 0 6px",
-    border: "0",
-    background: "transparent",
-    fontSize: "13px",
-    lineHeight: "18px",
-    cursor: "pointer",
-    transition: "filter .12s ease",
-  });
-  for (const btn of [toggleEl, navEl]) {
-    btn.addEventListener("pointerenter", () => (btn.style.filter = "brightness(1.35)"));
-    btn.addEventListener("pointerleave", () => (btn.style.filter = ""));
+  if (!widget) {
+    return null;
   }
-  bar.append(labelEl, toggleEl, navEl);
-  element.append(bar);
 
-  const widget = node.addDOMWidget(
-    `RGTHREE_TOGGLE_AND_NAV_${fastGroupKey}`,
-    "RGTHREE_FAST_GROUP",
-    element,
-    {serialize: false, getMinHeight: () => 24},
-  ) as FastGroupsToggleRowWidget;
-  // Classic LiteGraph positions DOM widgets by computeSize height; give a real row
-  // height so rows don't collapse/overlap. Vue ignores this and uses the grid.
-  (widget as any).computeSize = (width: number) => [width, 24];
   widget.fastGroupKey = fastGroupKey;
   widget.group = group;
+  widget.inputSlot = node.addInput(fastGroupKey, "BOOLEAN", {widget, label}) ?? null;
 
-  const state = {label: "", toggled: false};
-  // Decided once. Re-checking on every update meant the first frame (row not yet
-  // attached) used the classic palette and then flipped to the Vue one.
-  const isVueRenderer = !!document.querySelector("[data-node-id]");
-  const api = {
-    state,
-    get label() {
-      return state.label;
-    },
-    set label(v: string) {
-      state.label = v;
-    },
-    get toggled() {
-      return state.toggled;
-    },
-    set toggled(v: boolean) {
-      state.toggled = v;
-      api.updateView();
-    },
-    updateView: () => {
-      const isVue = isVueRenderer;
-      if (isVue) {
-        bar.style.background = "var(--input, #313235)";
-        bar.style.border = "0";
-        bar.style.borderRadius = "6px";
-        labelEl.style.color = "var(--foreground, #eee)";
-        navEl.style.color = "var(--muted-foreground, #9ca3af)";
-        navEl.style.borderLeft = "1px solid var(--border, #3c3d42)";
-        toggleEl.style.background = state.toggled ? "rgba(137,153,170,.22)" : "rgba(0,0,0,.28)";
-        toggleEl.style.borderColor = state.toggled ? "#89A" : "var(--border, #3c3d42)";
-      } else {
-        bar.style.background = LiteGraph.WIDGET_BGCOLOR;
-        bar.style.border = `1px solid ${LiteGraph.WIDGET_OUTLINE_COLOR}`;
-        bar.style.borderRadius = "12px";
-        labelEl.style.color = LiteGraph.WIDGET_TEXT_COLOR;
-        navEl.style.color = "#89A";
-        navEl.style.borderLeft = `1px solid ${LiteGraph.WIDGET_OUTLINE_COLOR}`;
-        toggleEl.style.background = state.toggled ? "rgba(137,153,170,.25)" : "rgba(0,0,0,.35)";
-        toggleEl.style.borderColor = state.toggled ? "#89A" : LiteGraph.WIDGET_OUTLINE_COLOR;
-      }
-      labelEl.textContent = state.label;
-      element.title = state.label;
-      toggleText.textContent = state.toggled ? "yes" : "no";
-      toggleText.style.color = state.toggled
-        ? (isVue ? "var(--foreground, #eee)" : LiteGraph.WIDGET_TEXT_COLOR)
-        : (isVue ? "var(--muted-foreground, #b6bcc6)" : LiteGraph.WIDGET_SECONDARY_TEXT_COLOR);
-      toggleDot.style.background = state.toggled ? "#9fc0e8" : "#6b7280";
-      toggleDot.style.boxShadow = state.toggled ? "0 0 6px rgba(159,192,232,.8)" : "none";
-      toggleEl.setAttribute("aria-pressed", String(state.toggled));
-      navEl.style.display = node.properties?.[PROPERTY_SHOW_NAV] === false ? "none" : "";
-    },
-    doModeChange: (force?: boolean, skipOtherNodeCheck?: boolean) => {
-      widget.group.recomputeInsideNodes();
-      const hasAnyActiveNodes = getGroupNodes(widget.group).some(
-        (n) => n.mode === LiteGraph.ALWAYS,
-      );
-      let newValue = force != null ? force : !hasAnyActiveNodes;
-      if (skipOtherNodeCheck !== true) {
-        if (newValue && node.getPropString(PROPERTY_RESTRICTION, "").includes(" one")) {
-          for (const other of node.widgets) {
-            const otherApi = (other as any).element?.rgthreeApi;
-            if (typeof otherApi?.doModeChange === "function") otherApi.doModeChange(false, true);
+  /**
+   * Applies this row's state to every node in the group, honouring the toggle
+   * restriction property. Shared by the click handler and the controller's bulk actions.
+   */
+  widget.doModeChange = (force?: boolean, skipOtherNodeCheck?: boolean) => {
+    widget.group.recomputeInsideNodes();
+    const hasAnyActiveNodes = getGroupNodes(widget.group).some(
+      (n) => n.mode === LiteGraph.ALWAYS,
+    );
+    let newValue = force != null ? force : !hasAnyActiveNodes;
+    if (skipOtherNodeCheck !== true) {
+      if (newValue && node.getPropString(PROPERTY_RESTRICTION, "").includes(" one")) {
+        for (const other of node.widgets) {
+          if (other !== widget && typeof (other as any).doModeChange === "function") {
+            (other as any).doModeChange(false, true);
           }
-        } else if (!newValue && node.properties?.[PROPERTY_RESTRICTION] === "always one") {
-          newValue = node.widgets.every(
-            (other) => other === widget || !(other as any).element?.rgthreeApi?.toggled,
-          );
         }
+      } else if (!newValue && node.properties?.[PROPERTY_RESTRICTION] === "always one") {
+        newValue = node.widgets.every(
+          (other) => other === widget || !(other as any).value,
+        );
       }
-      changeModeOfNodes(
-        getGroupNodes(widget.group),
-        newValue ? node.modeOn : node.modeOff,
-      );
-      widget.group.rgthree_hasAnyActiveNode = newValue;
-      api.toggled = newValue;
-      widget.group.graph?.setDirtyCanvas(true, false);
-    },
-    toggle: (value?: boolean) => {
-      value = value == null ? !state.toggled : value;
-      if (value !== state.toggled) api.doModeChange();
-    },
-    serializeValue: () => ({toggled: state.toggled}),
+    }
+    changeModeOfNodes(
+      getGroupNodes(widget.group),
+      newValue ? node.modeOn : node.modeOff,
+    );
+    widget.group.rgthree_hasAnyActiveNode = newValue;
+    // Native row; it repaints itself.
+    widget.value = newValue;
   };
-  (element as any).rgthreeApi = api;
-  Object.defineProperty(widget, "label", {
-    get: () => state.label,
-    set: (v: string) => {
-      state.label = v;
-    },
-    configurable: true,
-  });
-  Object.defineProperty(widget, "toggled", {
-    get: () => state.toggled,
-    set: (v: boolean) => {
-      api.toggled = v;
-    },
-    configurable: true,
-  });
 
-  toggleEl.addEventListener("click", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    api.toggle();
-  });
-  // Clicking anywhere on the row toggles the group; nav keeps its own action.
-  element.addEventListener("click", (event) => {
-    if (event.target === navEl || navEl.contains(event.target as Node)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    api.toggle();
-  });
-  element.addEventListener("pointerenter", () => {
-    element.style.filter = "brightness(1.08)";
-  });
-  element.addEventListener("pointerleave", () => {
-    element.style.filter = "";
-  });
-  navEl.addEventListener("click", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    const canvas = app.canvas as TLGraphCanvas;
-    canvas.centerOnNode(widget.group);
-    const zoomCurrent = canvas.ds?.scale || 1;
-    const zoomX = canvas.canvas.width / widget.group._size[0] - 0.02;
-    const zoomY = canvas.canvas.height / widget.group._size[1] - 0.02;
-    canvas.setZoom(Math.min(zoomCurrent, zoomX, zoomY), [
-      canvas.canvas.width / 2,
-      canvas.canvas.height / 2,
-    ]);
-    canvas.setDirty(true, true);
-  });
+  /** True when a link drives this switch instead of the user. */
+  widget.isDrivenByLink = () => {
+    const index = node.inputs?.indexOf(widget.inputSlot);
+    if (index == null || index < 0) return false;
+    return node.getInputLink?.(index) != null;
+  };
 
-  api.updateView();
+  /**
+   * Centres the canvas on the group this row controls.
+   *
+   * A row stands for a whole group rather than one node, so there is no single node to jump
+   * to; centring on the group's bounding box is the equivalent move.
+   */
+  widget.jumpToTarget = () => jumpToGroup(node, widget.group as LGraphGroup);
+
+  /**
+   * Routes a click on the arrow to the jump, instead of toggling the switch.
+   *
+   * `onPointerDown` is the only hook the platform consults before it hands the event to the
+   * widget's own `onClick`. `mouse` looks like the natural fit but is unreachable here: the
+   * platform only falls back to it when `toConcreteWidget` finds no implementation, and a
+   * `toggle` always maps to `BooleanWidget`, so that branch never runs for a native row.
+   *
+   * Returning `true` claims the event, which is what stops the switch from also toggling.
+   */
+  // Nodes 2.0 renders rows as DOM and needs an element arrow; the classic canvas paints its own.
+  scheduleNavButton(node, widget, () => !!node.properties?.[PROPERTY_SHOW_NAV]);
+
+  /**
+   * Mirrors mode changes made outside this switch back onto the row.
+   *
+   * A row stands for a whole group, so every member is watched and the row follows the group's
+   * aggregate state: on when any member is active, matching what the switch itself sets.
+   */
+  const syncFromGroup = () => {
+    const active = getGroupNodes(group).some((n) => n.mode === node.modeOn);
+    group.rgthree_hasAnyActiveNode = active;
+    if (widget.value === active) {
+      return;
+    }
+    widget.value = active;
+  };
+  widget.watchGroupMembers = () => {
+    for (const member of getGroupNodes(group)) {
+      watchNodeMode(member, syncFromGroup);
+    }
+  };
+  widget.watchGroupMembers();
+
+  widget.onPointerDown = (pointer: any, host: any, canvas: any): boolean => {
+    if (!node.properties?.[PROPERTY_SHOW_NAV]) {
+      return false;
+    }
+
+    const graphMouse = canvas?.graph_mouse;
+    if (!Array.isArray(graphMouse) || graphMouse.length < 2) {
+      return false;
+    }
+
+    const nodePos = host?.pos ?? [0, 0];
+    const pos: [number, number] = [
+      graphMouse[0] - nodePos[0],
+      graphMouse[1] - nodePos[1],
+    ];
+    const width = host?.size?.[0] ?? node.size[0];
+    const height = (globalThis as any).LiteGraph?.NODE_WIDGET_HEIGHT ?? 20;
+
+    if (!isOnNavArrow(pos, width, widget.last_y ?? 0, height)) {
+      return false;
+    }
+    widget.jumpToTarget();
+    return true;
+  };
+
   return widget;
 }
 
@@ -694,10 +668,5 @@ app.registerExtension({
   name: "rgthree.FastGroupsMuter",
   registerCustomNodes() {
     FastGroupsMuter.setUp();
-  },
-  loadedGraphNode(node: LGraphNode) {
-    if (node.type == FastGroupsMuter.title) {
-      (node as FastGroupsMuter).tempSize = [...node.size] as Point;
-    }
   },
 });

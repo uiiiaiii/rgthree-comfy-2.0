@@ -2,9 +2,10 @@
 .rgthree-dialog {
   outline: 0;
   border: 0;
-  border-radius: 6px;
-  background: #414141;
-  color: #fff;
+  border-radius: 8px;
+  // Matches the platform's own panels so the dialog does not look foreign next to them.
+  background: var(--comfy-menu-bg, #2b2b2b);
+  color: var(--input-text, #ddd);
   box-shadow:
     inset 1px 1px 0px rgba(255, 255, 255, 0.05),
     inset -1px -1px 0px rgba(0, 0, 0, 0.5),
@@ -15,6 +16,11 @@
   font-size: 1rem;
   padding: 0;
   max-height: calc(100% - 32px);
+
+  // A modal `<dialog>` is centred by the UA's `margin: auto`, but the platform's CSS reset
+  // zeroes margins on every element, which pins the dialog to the top-left corner. Restoring
+  // it here is what actually centres it.
+  margin: auto;
 
   *, *::before, *::after {
     box-sizing: inherit;
@@ -127,3 +133,58 @@ body.rgthree-dialog-open > *:not(.rgthree-dialog):not(.rgthree-top-messages-cont
   filter: blur(5px);
 }
 
+/* The panel's `colors` control prints its own label, and the panel row prints one too, so
+   the name shows twice. The row's label is the one worth keeping: it stays editable when
+   the row is renamed, and it lines up with every other row. */
+[data-testid="colors"] > span.shrink-0.truncate {
+  display: none;
+}
+
+/* Settings editor opened from the node's context menu. */
+.rgthree-properties-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 440px;
+
+  .rgthree-property-row {
+    display: grid;
+    grid-template-columns: 140px minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    cursor: default;
+  }
+
+  .rgthree-property-label {
+    text-align: right;
+    opacity: 0.85;
+  }
+
+  .rgthree-property-hint {
+    grid-column: 2;
+    font-size: 0.85em;
+    opacity: 0.6;
+    margin-top: -4px;
+  }
+
+  .rgthree-property-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 6px 10px;
+    border: 1px solid var(--border-color, #4e4e4e);
+    border-radius: 6px;
+    background: var(--comfy-input-bg, #222);
+    color: inherit;
+    font: inherit;
+    outline: none;
+
+    &:focus {
+      border-color: var(--comfy-input-text-active, #5b8dd9);
+    }
+  }
+
+  input[type="checkbox"].rgthree-property-input {
+    width: auto;
+    justify-self: start;
+  }
+}

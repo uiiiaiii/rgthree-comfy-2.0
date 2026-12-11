@@ -44,9 +44,4 @@ app.registerExtension({
   registerCustomNodes() {
     BypasserNode.setUp();
   },
-  loadedGraphNode(node: LGraphNode) {
-    if (node.type == BypasserNode.title) {
-      (node as any)._tempWidth = node.size[0];
-    }
-  },
 });

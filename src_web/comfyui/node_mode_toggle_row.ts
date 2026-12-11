@@ -1,299 +1,252 @@
-import type {LGraphNode, LGraphCanvas as TLGraphCanvas} from "@comfyorg/frontend";
-import {app} from "scripts/app.js";
+import type {LGraphNode} from "@comfyorg/frontend";
 import {changeModeOfNodes} from "./utils.js";
+import {scheduleNavButton} from "./nav_button.js";
+import {watchNodeMode} from "./mode_watch.js";
 
-type NodeModeToggleRowWidget = any;
+/** A controller row: one ComfyUI toggle widget paired with a BOOLEAN input slot. */
+export type NodeModeToggleRowWidget = any;
 
-/** Marks a row element so the stylesheet below can target its grid. */
-export const ROW_MARK = "rgthree-mode-row";
+/** Centres the canvas on `node`, shared by both row implementations. */
+export function jumpToNode(controller: any, node: LGraphNode): void {
+  const canvas: any = controller.graph?.canvas ?? (globalThis as any).app?.canvas;
+  if (!canvas?.centerOnNode) {
+    return;
+  }
+  canvas.centerOnNode(node);
+  canvas.setDirty?.(true, true);
+}
 
 /**
- * ComfyUI's widget grid defaults to `align-content: normal` (= stretch), so when a
- * node is taller than its rows the leftover height is split across them and the
- * row spacing grows. Pinning `align-content: start` keeps spacing fixed and leaves
- * the extra space at the bottom. Declared as CSS (not set from JS after mount) so
- * the browser's first layout is already correct and no frame is wrong.
+ * Row label: "Enable <node title>", the wording this controller has always used.
+ *
+ * Shared by the row factory and the controller's stabilisation pass so the two never fight
+ * over the widget's name.
  */
-function installRowCss() {
-  if (typeof document === "undefined" || document.getElementById("rgthree-mode-row-css")) return;
-  const style = document.createElement("style");
-  style.id = "rgthree-mode-row-css";
-  style.textContent =
-    `[data-testid="node-widgets"]:has(.${ROW_MARK}){align-content:start!important;row-gap:4px!important;}`;
-  (document.head || document.documentElement).appendChild(style);
+export function formatRowLabel(node: LGraphNode): string {
+  return `Enable ${String(node.title ?? "").trim()}`.trim();
 }
-installRowCss();
 
+/**
+ * Geometry of the navigation arrow, which shares the row's pill with the switch.
+ *
+ * One pill holds both controls, with a divider between them — that is what makes the row read
+ * as a single control instead of a switch plus a stray glyph.
+ */
+export const NAV_ARROW = {
+  /** Radius of the arrow's clickable circle. */
+  hitRadius: 7,
+  /**
+   * Distance from the node's right edge to the arrow's centre.
+   *
+   * The arrow sits *on* the switch's knob rather than beside it: it marks the row as jumpable and
+   * reads as part of the control. `BooleanWidget` draws the knob at `width - margin * 2`
+   * (`width - 30`), so this has to match that to land on the dot instead of overlapping its rim.
+   */
+  rightOffset: 30,
+  /** Inset of the pill from the node's edges; matches the platform's own widget margin. */
+  margin: 15,
+} as const;
+
+/**
+ * Centre (node-local x) of the navigation arrow.
+ *
+ * The arrow sits just outside the pill's right edge, clear of the switch knob.
+ */
+export function getNavArrowCenterX(nodeWidth: number): number {
+  return nodeWidth - NAV_ARROW.rightOffset;
+}
+
+/**
+ * Draws just the navigation arrow, at the right edge of a row drawn `width` wide.
+ *
+ * The pill itself, its switch and its text are left to the platform: drawing them here would
+ * mean re-implementing `BooleanWidget`'s geometry and palette, which is how the row ended up
+ * looking foreign next to ComfyUI's own controls. Only the arrow is ours, so only the arrow is
+ * painted.
+ *
+ * On the classic canvas this runs from the node's foreground pass. Nodes 2.0 renders rows as
+ * DOM and never reaches it, so the arrow there is an element instead (`nav_button.ts`).
+ *
+ * `ctx` is already translated to the node's origin, so `top` is the row's top edge in
+ * node-local coordinates.
+ */
+export function drawNavArrow(
+  ctx: CanvasRenderingContext2D,
+  widget: any,
+  nodeWidth: number,
+  top: number,
+  height: number,
+): void {
+  const lowQuality = (globalThis as any).app?.canvas?.ds?.scale <= 0.5;
+  if (lowQuality) {
+    return;
+  }
+
+  const centerX = getNavArrowCenterX(nodeWidth);
+  const centerY = top + height / 2;
+  const half = NAV_ARROW.hitRadius * 0.62;
+  const head = NAV_ARROW.hitRadius * 0.45;
+
+  // Same colours the platform gives the row's own value text, so the arrow reads as part of the
+  // switch: bright when it is on, muted when it is off.
+  const color = widget?.value
+    ? (widget.text_color ?? "#fff")
+    : (widget.secondary_text_color ?? "#999");
+
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1.75;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  ctx.moveTo(centerX - half, centerY);
+  ctx.lineTo(centerX + half, centerY);
+  ctx.moveTo(centerX + half - head, centerY - head);
+  ctx.lineTo(centerX + half, centerY);
+  ctx.lineTo(centerX + half - head, centerY + head);
+  ctx.stroke();
+  ctx.restore();
+}
+
+/**
+ * True when `pos` (node-local) falls on the arrow of a row drawn `width` wide at `top`.
+ *
+ * Mirrors {@link drawNavArrow}'s geometry, so what the user clicks is what they see.
+ */
+export function isOnNavArrow(pos: [number, number], nodeWidth: number, top: number, height: number): boolean {
+  const centerX = getNavArrowCenterX(nodeWidth);
+  const centerY = top + height / 2;
+  const dx = pos[0] - centerX;
+  const dy = pos[1] - centerY;
+  return dx * dx + dy * dy <= NAV_ARROW.hitRadius * NAV_ARROW.hitRadius;
+}
+
+/**
+ * Builds one toggle row for a controlled node.
+ *
+ * The row is a native ComfyUI `toggle` widget rather than a hand-built DOM element. That
+ * matters for more than looks: a native widget is drawn by the platform's own BooleanWidget,
+ * and pairing it with a `BOOLEAN` input slot makes the switch a real socket. A real socket
+ * can be driven by a link, promoted to a subgraph parameter, and serialised like any other
+ * input — none of which a custom DOM widget can do.
+ *
+ * The input slot is named after `nodeKey` (`<graphId>:<nodeId>`) because that is the only
+ * stable identity a controlled node has: titles change, ids do not. The readable label is
+ * carried on `label` so the node still shows "Enable <title>".
+ */
 export function createNodeModeToggleRowWidget(
   targetNode: LGraphNode,
   controller: any,
   nodeKey: string,
 ): NodeModeToggleRowWidget {
-  const element = document.createElement("div");
-  element.classList.add(ROW_MARK);
-  Object.assign(element.style, {
-    display: "flex",
-    alignItems: "center",
-    boxSizing: "border-box",
-    width: "100%",
-    height: "24px",
-    flex: "0 0 auto",
-    userSelect: "none",
-    cursor: "pointer",
-  });
-  element.addEventListener("pointerdown", (event) => event.stopPropagation());
-  element.addEventListener("dblclick", (event) => event.stopPropagation());
+  // The platform's BooleanWidget draws the name beside the switch, so it only gets the
+  // leftover width. A bare title is not enough either: several nodes often share a title
+  // (many "切换" in one graph), which makes the rows indistinguishable. Node id is unique
+  // within its graph, so append it — short, stable, and enough to tell rows apart.
+  const label = formatRowLabel(targetNode);
 
-  const bar = document.createElement("div");
-  Object.assign(bar.style, {
-    display: "flex",
-    alignItems: "center",
-    gap: "8px",
-    boxSizing: "border-box",
-    flex: "1 1 auto",
-    minWidth: "0",
-    width: "100%",
-    height: "24px",
-    padding: "0 8px",
-    borderRadius: "6px",
-    background: "var(--input, #313235)",
-    color: "var(--foreground, #eee)",
-    font: "12px Arial",
-    cursor: "pointer",
-  });
-
-  const labelEl = document.createElement("span");
-  Object.assign(labelEl.style, {
-    flex: "1",
-    minWidth: "0",
-    overflow: "hidden",
-    textOverflow: "ellipsis",
-    whiteSpace: "nowrap",
-    // Must accept clicks so the whole row is a hit area.
-    pointerEvents: "auto",
-  });
-
-  const toggleEl = document.createElement("button");
-  toggleEl.type = "button";
-  // Fixed width/height: "yes" and "no" render at different widths, which used to
-  // make the pill resize when toggled. Lock every box dimension instead.
-  Object.assign(toggleEl.style, {
-    display: "flex",
-    alignItems: "center",
-    justifyContent: "center",
-    gap: "6px",
-    width: "52px",
-    minWidth: "52px",
-    maxWidth: "52px",
-    height: "18px",
-    minHeight: "18px",
-    maxHeight: "18px",
-    flex: "0 0 52px",
-    padding: "0",
-    boxSizing: "border-box",
-    borderRadius: "999px",
-    border: "1px solid transparent",
-    background: "transparent",
-    cursor: "pointer",
-    font: "11px Arial",
-    transition: "filter .12s ease",
-  });
-  const toggleText = document.createElement("span");
-  toggleText.style.pointerEvents = "none";
-  const toggleDot = document.createElement("span");
-  Object.assign(toggleDot.style, {
-    width: "10px",
-    height: "10px",
-    borderRadius: "50%",
-    flex: "0 0 auto",
-    pointerEvents: "none",
-    transition: "background .12s ease",
-  });
-  toggleEl.append(toggleText, toggleDot);
-
-  const navEl = document.createElement("button");
-  navEl.type = "button";
-  navEl.textContent = "➜";
-  navEl.title = "Go to node";
-  Object.assign(navEl.style, {
-    width: "18px",
-    height: "18px",
-    padding: "0 0 0 6px",
-    border: "0",
-    background: "transparent",
-    fontSize: "13px",
-    lineHeight: "18px",
-    cursor: "pointer",
-    transition: "filter .12s ease",
-  });
-  for (const btn of [toggleEl, navEl]) {
-    btn.addEventListener("pointerenter", () => (btn.style.filter = "brightness(1.35)"));
-    btn.addEventListener("pointerleave", () => (btn.style.filter = ""));
-  }
-  bar.append(labelEl, toggleEl, navEl);
-  element.append(bar);
-
-  const state = {label: "", toggled: false};
-
-  const widget = controller.addDOMWidget(
-    `RGTHREE_TOGGLE_AND_NAV_${nodeKey}`,
-    "RGTHREE_FAST_GROUP",
-    element,
-    {
-      serialize: true,
-      getMinHeight: () => 24,
-      // LiteGraph serializes DOM widgets through widget.value, which reads these.
-      getValue: () => state.toggled,
-      setValue: (value: unknown) => {
-        if (typeof value === "boolean") state.toggled = value;
-      },
+  const widget: any = controller.addWidget(
+    "toggle",
+    label,
+    targetNode.mode === controller.modeOn,
+    (value: boolean) => {
+      // Only user interaction reaches here; programmatic writes set `.value` directly.
+      changeModeOfNodes(targetNode, value ? controller.modeOn : controller.modeOff);
     },
-  ) as NodeModeToggleRowWidget;
-  (widget as any).computeSize = (width: number) => [width, 24];
+    // Mirrors ComfyUI's own `useBooleanWidget`: only `label_on`/`label_off` from a node
+    // definition are passed through, and neither is set here, so both stay undefined and
+    // each renderer draws its native appearance.
+    {serialize: true},
+  );
+
+  if (!widget) {
+    return null;
+  }
+
   widget.nodeKey = nodeKey;
   widget.targetNode = targetNode;
 
-  // Decided once, from the document, before the row is attached. Re-checking
-  // `closest("[data-node-id]")` on every update meant the first frame (row not yet
-  // attached) took the classic palette and then flipped to the Vue palette, which
-  // is the one-frame style jump on refresh.
-  const isVueRenderer = !!document.querySelector("[data-node-id]");
-  const setStyle = (el: HTMLElement, property: string, value: string, applied: Map<string, string>) => {
-    if (applied.get(property) === value) return;
-    el.style.setProperty(property, value);
-    applied.set(property, value);
-  };
-  const barStyles = new Map<string, string>();
-  const labelStyles = new Map<string, string>();
-  const toggleStyles = new Map<string, string>();
-  const navStyles = new Map<string, string>();
-  const dotStyles = new Map<string, string>();
-  const textStyles = new Map<string, string>();
+  // The socket. `widget` links the slot to this toggle so the platform keeps the two in
+  // sync and recognises the pair as one input.
+  const slot = controller.addInput(nodeKey, "BOOLEAN", {widget, label});
+  widget.inputSlot = slot ?? null;
 
-  const applyRendererStyles = (isVue: boolean) => {
-    if (isVue) {
-      setStyle(bar, "background", "var(--input, #313235)", barStyles);
-      setStyle(bar, "border", "0", barStyles);
-      setStyle(bar, "border-radius", "6px", barStyles);
-      setStyle(navEl, "color", "var(--muted-foreground, #9ca3af)", navStyles);
-      setStyle(navEl, "border-left", "1px solid var(--border, #3c3d42)", navStyles);
-    } else {
-      setStyle(bar, "background", LiteGraph.WIDGET_BGCOLOR, barStyles);
-      setStyle(bar, "border", `1px solid ${LiteGraph.WIDGET_OUTLINE_COLOR}`, barStyles);
-      setStyle(bar, "border-radius", "12px", barStyles);
-      setStyle(navEl, "color", "#89A", navStyles);
-      setStyle(navEl, "border-left", `1px solid ${LiteGraph.WIDGET_OUTLINE_COLOR}`, navStyles);
+  /**
+   * Applies a mode to the controlled node and reflects it on the widget.
+   * Shared by the click handler and the controller's bulk actions.
+   */
+  widget.doModeChange = (turnOn: boolean) => {
+    changeModeOfNodes(targetNode, turnOn ? controller.modeOn : controller.modeOff);
+    // The row is a native widget, so it repaints itself; the canvas needs no nudge here.
+    widget.value = turnOn;
+  };
+
+  /** True when a link is driving this switch instead of the user. */
+  widget.isDrivenByLink = () => {
+    const index = controller.inputs?.indexOf(widget.inputSlot);
+    if (index == null || index < 0) return false;
+    return controller.getInputLink?.(index) != null;
+  };
+
+  /**
+   * Centres the canvas on the node this row controls.
+   *
+   * Reached from the arrow drawn at the row's right edge; see {@link drawNavArrow}.
+   */
+  widget.jumpToTarget = () => jumpToNode(controller, targetNode);
+
+  /**
+   * Routes a click on the arrow to the jump, instead of toggling the switch.
+   *
+   * `onPointerDown` is the only hook the platform consults before it hands the event to the
+   * widget's own `onClick`. `mouse` looks like the natural fit but is unreachable here: the
+   * platform only falls back to it when `toConcreteWidget` finds no implementation, and a
+   * `toggle` always maps to `BooleanWidget`, so that branch never runs for a native row.
+   *
+   * Returning `true` claims the event, which is what stops the switch from also toggling.
+   */
+  // Nodes 2.0 renders rows as DOM and needs an element arrow; the classic canvas paints its own.
+  scheduleNavButton(controller, widget, () => !!controller.properties?.["showNav"]);
+
+  /**
+   * Mirrors a mode change made outside this switch — the node's own context menu, or any other
+   * code assigning `node.mode` — back onto the row.
+   *
+   * Without this the row keeps showing whatever it last set, which makes a manually bypassed
+   * node look enabled here.
+   */
+  watchNodeMode(targetNode, () => {
+    const shouldBeOn = targetNode.mode === controller.modeOn;
+    if (widget.value === shouldBeOn) {
+      return;
     }
-    setStyle(labelEl, "color", isVue ? "var(--foreground, #eee)" : LiteGraph.WIDGET_TEXT_COLOR, labelStyles);
+    widget.value = shouldBeOn;
+  });
+
+  widget.onPointerDown = (pointer: any, node: any, canvas: any): boolean => {
+    if (!controller.properties?.["showNav"]) {
+      return false;
+    }
+
+    const graphMouse = canvas?.graph_mouse;
+    if (!Array.isArray(graphMouse) || graphMouse.length < 2) {
+      return false;
+    }
+
+    const nodePos = node?.pos ?? [0, 0];
+    const pos: [number, number] = [
+      graphMouse[0] - nodePos[0],
+      graphMouse[1] - nodePos[1],
+    ];
+    const width = node?.size?.[0] ?? controller.size[0];
+    const height = (globalThis as any).LiteGraph?.NODE_WIDGET_HEIGHT ?? 20;
+
+    if (!isOnNavArrow(pos, width, widget.last_y ?? 0, height)) {
+      return false;
+    }
+    widget.jumpToTarget();
+    return true;
   };
-  // Apply before the element is ever attached, so the very first paint is correct.
-  applyRendererStyles(isVueRenderer);
 
-  const api = {
-    state,
-    get label() { return state.label; },
-    set label(v: string) { state.label = v; },
-    get toggled() { return state.toggled; },
-    set toggled(v: boolean) {
-      state.toggled = v;
-      api.updateView();
-    },
-    updateView: () => {
-      const isVue = isVueRenderer;
-      applyRendererStyles(isVue);
-      if (labelEl.textContent !== state.label) labelEl.textContent = state.label;
-      if (element.title !== state.label) element.title = state.label;
-      const value = state.toggled ? "yes" : "no";
-      if (toggleText.textContent !== value) toggleText.textContent = value;
-      setStyle(toggleText, "color", state.toggled
-        ? (isVue ? "var(--foreground, #eee)" : LiteGraph.WIDGET_TEXT_COLOR)
-        : (isVue ? "var(--muted-foreground, #b6bcc6)" : LiteGraph.WIDGET_SECONDARY_TEXT_COLOR), textStyles);
-      setStyle(toggleEl, "background", state.toggled
-        ? (isVue ? "rgba(137,153,170,.22)" : "rgba(137,153,170,.25)")
-        : (isVue ? "rgba(0,0,0,.28)" : "rgba(0,0,0,.35)"), toggleStyles);
-      setStyle(toggleEl, "border-color", state.toggled
-        ? "#89A"
-        : (isVue ? "var(--border, #3c3d42)" : LiteGraph.WIDGET_OUTLINE_COLOR), toggleStyles);
-      setStyle(toggleDot, "background", state.toggled ? "#9fc0e8" : "#6b7280", dotStyles);
-      setStyle(toggleDot, "box-shadow", state.toggled ? "0 0 6px rgba(159,192,232,.8)" : "none", dotStyles);
-      const pressed = String(state.toggled);
-      if (toggleEl.getAttribute("aria-pressed") !== pressed) toggleEl.setAttribute("aria-pressed", pressed);
-      const navDisplay = controller.properties?.["showNav"] === false ? "none" : "";
-      if (navEl.style.display !== navDisplay) navEl.style.display = navDisplay;
-    },
-    doModeChange: (force?: boolean, skipOtherNodeCheck?: boolean) => {
-      let newValue = force == null ? targetNode.mode === controller.modeOff : force;
-      if (skipOtherNodeCheck !== true) {
-        const restriction = String(controller.properties?.["toggleRestriction"] ?? "");
-        if (newValue && restriction.includes(" one")) {
-          // Honour the same "max one" / "always one" rule as the group controller.
-          for (const other of controller.widgets) {
-            if (other === widget) continue;
-            if (other.element?.rgthreeApi?.toggled) other.element.rgthreeApi.doModeChange?.(false, true);
-          }
-        } else if (!newValue && restriction === "always one") {
-          newValue = controller.widgets.every(
-            (other: any) => other === widget || !other.element?.rgthreeApi?.toggled,
-          );
-        }
-      }
-      changeModeOfNodes(targetNode, newValue ? controller.modeOn : controller.modeOff);
-      api.toggled = newValue;
-      targetNode.graph?.setDirtyCanvas(true, false);
-    },
-    toggle: (value?: boolean) => {
-      value = value == null ? !state.toggled : value;
-      if (value !== state.toggled) api.doModeChange();
-    },
-    // Keep the original boolean value format so existing workflows stay compatible.
-    serializeValue: () => state.toggled,
-  };
-  (element as any).rgthreeApi = api;
-  (widget as any).serializeValue = api.serializeValue;
-  Object.defineProperty(widget, "label", {
-    get: () => state.label,
-    set: (v: string) => { state.label = v; },
-    configurable: true,
-  });
-  Object.defineProperty(widget, "toggled", {
-    get: () => state.toggled,
-    set: (v: boolean) => { api.toggled = v; },
-    configurable: true,
-  });
-
-  toggleEl.addEventListener("click", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    api.toggle();
-  });
-  // Clicking anywhere on the row toggles it; the nav arrow keeps its own action.
-  element.addEventListener("click", (event) => {
-    if (event.target === navEl || navEl.contains(event.target as Node)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    api.toggle();
-  });
-  element.addEventListener("pointerenter", () => {
-    element.style.filter = "brightness(1.08)";
-  });
-  element.addEventListener("pointerleave", () => {
-    element.style.filter = "";
-  });
-  navEl.addEventListener("click", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-    const canvas = app.canvas as TLGraphCanvas;
-    canvas.centerOnNode(targetNode);
-    const zoomCurrent = canvas.ds?.scale || 1;
-    const zoomX = canvas.canvas.width / targetNode.size[0] - 0.02;
-    const zoomY = canvas.canvas.height / targetNode.size[1] - 0.02;
-    canvas.setZoom(Math.min(zoomCurrent, zoomX, zoomY), [
-      canvas.canvas.width / 2,
-      canvas.canvas.height / 2,
-    ]);
-    canvas.setDirty(true, true);
-  });
-
-  api.updateView();
   return widget;
 }

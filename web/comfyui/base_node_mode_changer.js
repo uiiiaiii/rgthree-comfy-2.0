@@ -1,7 +1,8 @@
 import { app } from "../../scripts/app.js";
 import { BaseAnyInputConnectedNode } from "./base_any_input_connected_node.js";
-import { createNodeModeToggleRowWidget } from "./node_mode_toggle_row.js";
-import { PassThroughFollowing, SUBGRAPH_INPUT_ID, resolveSubgraphInputSource, } from "./utils.js";
+import { createNodeModeToggleRowWidget, drawNavArrow, formatRowLabel, isOnNavArrow } from "./node_mode_toggle_row.js";
+import { syncNavArrows } from "./nav_support.js";
+import { PassThroughFollowing, SUBGRAPH_INPUT_ID, getConnectedInputNodesAndFilterPassThroughs, resolveSubgraphInputSource, } from "./utils.js";
 import { NodeTypesString } from "./constants.js";
 import { rgthree } from "./rgthree.js";
 import { watchGraphChanges } from "./utils_graph_change.js";
@@ -13,6 +14,7 @@ const PROPERTY_SHOW_NAV = "showNav";
 const PROPERTY_SHOW_ALL_GRAPHS = "showAllGraphs";
 const PROPERTY_SORT = "sort";
 const PROPERTY_SORT_CUSTOM_ALPHA = "customSortAlphabet";
+const PROPERTY_TOGGLE_RESTRICTION = "toggleRestriction";
 export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     getEnabledTargets() {
         var _a;
@@ -134,7 +136,6 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         }
     }
     endPromptRedirect() {
-        var _a, _b;
         const restores = this.__rgthreePromptRestores;
         this.__rgthreePromptRestores = null;
         if (!(restores === null || restores === void 0 ? void 0 : restores.length))
@@ -147,7 +148,6 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
                 console.error(e);
             }
         }
-        (_b = (_a = this.graph) === null || _a === void 0 ? void 0 : _a.setDirtyCanvas) === null || _b === void 0 ? void 0 : _b.call(_a, true, false);
     }
     validateDownstreamLink() {
         const enabled = this.getEnabledTargets();
@@ -166,6 +166,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         this.modeOff = -1;
         this.pendingToggleValues = null;
         this.pendingToggleNamed = null;
+        this.installArrowOverlay();
         this.properties[PROPERTY_MATCH_COLORS] = "";
         this.properties[PROPERTY_MATCH_TITLE] = "";
         this.properties[PROPERTY_SHOW_NAV] = true;
@@ -273,7 +274,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     onAdded(graph) {
         var _a;
         (_a = super.onAdded) === null || _a === void 0 ? void 0 : _a.call(this, graph);
-        this.scheduleStabilizeWidgets(100);
+        this.scheduleStabilizeWidgets(0);
     }
     collectAutomaticNodes() {
         var _a, _b;
@@ -320,6 +321,14 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
             ? info.widgets_values.filter((v) => typeof v === "boolean")
             : null;
         this.pendingToggleNamed = (_a = info === null || info === void 0 ? void 0 : info.widgets_values_named) !== null && _a !== void 0 ? _a : null;
+        this.buildRowsNow();
+        queueMicrotask(() => this.buildRowsNow());
+    }
+    buildRowsNow() {
+        if (!this.graph) {
+            return;
+        }
+        this.handleLinkedNodesStabilization(getConnectedInputNodesAndFilterPassThroughs(this));
     }
     filterAndSortNodes(linkedNodes) {
         var _a, _b, _c, _d;
@@ -396,36 +405,36 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         return nodes;
     }
     handleLinkedNodesStabilization(linkedNodes) {
-        var _a, _b, _c;
-        var _d;
+        var _a, _b, _c, _d, _e;
+        var _f;
         let changed = false;
         const nodes = this.getTargetNodes(linkedNodes);
         let index = 0;
         for (const node of nodes) {
-            const graphId = (_d = (_a = node.graph) === null || _a === void 0 ? void 0 : _a.id) !== null && _d !== void 0 ? _d : app.graph.id;
+            const graphId = (_f = (_a = node.graph) === null || _a === void 0 ? void 0 : _a.id) !== null && _f !== void 0 ? _f : app.graph.id;
             const nodeKey = `${graphId}:${node.id}`;
             let widget = this.widgets.find((w) => w.nodeKey === nodeKey);
-            const label = `Enable ${node.title}`;
+            const label = formatRowLabel(node);
             const namedValue = (_b = this.pendingToggleNamed) === null || _b === void 0 ? void 0 : _b[label];
             const indexedValue = (_c = this.pendingToggleValues) === null || _c === void 0 ? void 0 : _c[index];
             const pending = typeof namedValue === "boolean" ? namedValue : indexedValue;
             if (!widget) {
-                this._tempWidth = this.size[0];
                 widget = createNodeModeToggleRowWidget(node, this, nodeKey);
-                const api = widget.element.rgthreeApi;
-                api.label = label;
-                api.toggled = typeof pending === "boolean" ? pending : node.mode === this.modeOn;
+                if (!widget) {
+                    continue;
+                }
+                widget.value = typeof pending === "boolean" ? pending : node.mode === this.modeOn;
                 changed = true;
             }
-            const api = widget.element.rgthreeApi;
-            widget.targetNode = node;
-            if (api.label !== label) {
-                api.label = label;
+            const row = widget;
+            row.targetNode = node;
+            if (row.name !== label) {
+                row.name = label;
                 changed = true;
             }
             const shouldBeOn = node.mode === this.modeOn;
-            if (api.toggled !== shouldBeOn) {
-                api.toggled = shouldBeOn;
+            if (!((_d = row.isDrivenByLink) === null || _d === void 0 ? void 0 : _d.call(row)) && row.value !== shouldBeOn) {
+                row.value = shouldBeOn;
                 changed = true;
             }
             if (this.widgets[index] !== widget) {
@@ -433,33 +442,99 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
                 this.widgets.splice(index, 0, this.widgets.splice(oldIndex, 1)[0]);
                 changed = true;
             }
-            api.updateView();
             index++;
         }
         while (this.widgets.length > index) {
             this.removeWidget(index);
             changed = true;
         }
+        if (this.inputs) {
+            for (let i = this.inputs.length - 1; i >= 0; i--) {
+                const input = this.inputs[i];
+                const isRowSlot = this.widgets.some((w) => w.inputSlot === input);
+                if (!isRowSlot && input.type === "BOOLEAN") {
+                    this.removeInput(i);
+                    changed = true;
+                }
+            }
+        }
         if (changed) {
-            this._tempWidth = this.size[0];
-            this.setSize(this.computeSize(undefined));
+            const needed = this.computeSize(undefined);
+            this.setSize([this.size[0], Math.max(this.size[1], needed[1])]);
         }
         this.pendingToggleValues = null;
         this.pendingToggleNamed = null;
+        syncNavArrows(this, !!((_e = this.properties) === null || _e === void 0 ? void 0 : _e[PROPERTY_SHOW_NAV]));
         return changed;
     }
     forceWidgetOff(widget, skipOtherNodeCheck) {
-        var _a, _b;
-        (_b = (_a = widget.element) === null || _a === void 0 ? void 0 : _a.rgthreeApi) === null || _b === void 0 ? void 0 : _b.doModeChange(false, skipOtherNodeCheck);
+        var _a;
+        (_a = widget === null || widget === void 0 ? void 0 : widget.doModeChange) === null || _a === void 0 ? void 0 : _a.call(widget, false, skipOtherNodeCheck);
     }
     forceWidgetOn(widget, skipOtherNodeCheck) {
-        var _a, _b;
-        (_b = (_a = widget.element) === null || _a === void 0 ? void 0 : _a.rgthreeApi) === null || _b === void 0 ? void 0 : _b.doModeChange(true, skipOtherNodeCheck);
+        var _a;
+        (_a = widget === null || widget === void 0 ? void 0 : widget.doModeChange) === null || _a === void 0 ? void 0 : _a.call(widget, true, skipOtherNodeCheck);
     }
     forceWidgetToggle(widget, skipOtherNodeCheck) {
         var _a;
-        const api = (_a = widget.element) === null || _a === void 0 ? void 0 : _a.rgthreeApi;
-        api === null || api === void 0 ? void 0 : api.doModeChange(!api.toggled, skipOtherNodeCheck);
+        (_a = widget === null || widget === void 0 ? void 0 : widget.doModeChange) === null || _a === void 0 ? void 0 : _a.call(widget, !widget.value, skipOtherNodeCheck);
+    }
+    onPointerDown(pointer, node, canvas) {
+        var _a, _b, _c, _d;
+        var _e, _f, _g, _h, _j;
+        if (!((_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV])) {
+            return false;
+        }
+        const graphMouse = canvas === null || canvas === void 0 ? void 0 : canvas.graph_mouse;
+        if (!Array.isArray(graphMouse) || graphMouse.length < 2) {
+            return false;
+        }
+        const nodePos = (_e = node === null || node === void 0 ? void 0 : node.pos) !== null && _e !== void 0 ? _e : [0, 0];
+        const pos = [
+            graphMouse[0] - nodePos[0],
+            graphMouse[1] - nodePos[1],
+        ];
+        const width = (_f = (_b = node === null || node === void 0 ? void 0 : node.size) === null || _b === void 0 ? void 0 : _b[0]) !== null && _f !== void 0 ? _f : this.size[0];
+        const height = (_g = (_c = globalThis.LiteGraph) === null || _c === void 0 ? void 0 : _c.NODE_WIDGET_HEIGHT) !== null && _g !== void 0 ? _g : 20;
+        for (const row of (_h = this.widgets) !== null && _h !== void 0 ? _h : []) {
+            const widget = row;
+            if (!((_j = widget.nodeKey) !== null && _j !== void 0 ? _j : widget.fastGroupKey))
+                continue;
+            const top = typeof widget.last_y === "number" ? widget.last_y : null;
+            if (top == null)
+                continue;
+            if (!isOnNavArrow(pos, width, top, height))
+                continue;
+            (_d = widget.jumpToTarget) === null || _d === void 0 ? void 0 : _d.call(widget);
+            return true;
+        }
+        return false;
+    }
+    installArrowOverlay() {
+        var _a;
+        const base = (_a = this.drawWidgets) === null || _a === void 0 ? void 0 : _a.bind(this);
+        if (!base) {
+            return;
+        }
+        this.drawWidgets = (ctx, options) => {
+            var _a, _b, _c;
+            var _d, _e, _f;
+            base(ctx, options);
+            if (!((_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV]) || ((_b = globalThis.LiteGraph) === null || _b === void 0 ? void 0 : _b.vueNodesMode)) {
+                return;
+            }
+            const width = this.size[0];
+            const height = (_d = (_c = globalThis.LiteGraph) === null || _c === void 0 ? void 0 : _c.NODE_WIDGET_HEIGHT) !== null && _d !== void 0 ? _d : 20;
+            for (const row of (_e = this.widgets) !== null && _e !== void 0 ? _e : []) {
+                const widget = row;
+                if (!((_f = widget.nodeKey) !== null && _f !== void 0 ? _f : widget.fastGroupKey))
+                    continue;
+                const top = typeof widget.last_y === "number" ? widget.last_y : null;
+                if (top == null)
+                    continue;
+                drawNavArrow(ctx, widget, width, top, height);
+            }
+        };
     }
 }
 BaseNodeModeChanger.collapsible = false;

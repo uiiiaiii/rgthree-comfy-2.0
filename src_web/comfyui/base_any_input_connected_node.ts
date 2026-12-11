@@ -39,7 +39,6 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
    */
   readonly inputsPassThroughFollowing: PassThroughFollowing = PassThroughFollowing.NONE;
 
-  debouncerTempWidth: number = 0;
   schedulePromise: Promise<void> | null = null;
 
   constructor(title = BaseAnyInputConnectedNode.title) {
@@ -92,28 +91,53 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
    */
   private stabilizeInputsOutputs(): boolean {
     let changed = false;
-    const hasEmptyInput = !this.inputs[this.inputs.length - 1]?.link;
-    if (!hasEmptyInput) {
+
+    // An input that carries a widget is a controller row (a boolean switch), not a
+    // connection slot. Those must survive untouched: they are unlinked by design, and the
+    // generic cleanup below would otherwise delete every one of them as an "empty" slot.
+    const hasWidget = (input: any) => !!input?.widget;
+
+    // Look for a free slot anywhere, not just at the end. Rows are appended after it, so
+    // the last input is normally a row — testing only that re-added an empty slot on every
+    // stabilisation pass, and the spares pushed the row sockets away from their switches.
+    const freeInputs = (this.inputs ?? []).filter((input) => !hasWidget(input));
+    if (!freeInputs.some((input) => !input.link)) {
       this.addInput("", "*");
       changed = true;
     }
-    for (let index = this.inputs.length - 2; index >= 0; index--) {
+    for (let index = this.inputs.length - 1; index >= 0; index--) {
       const input = this.inputs[index]!;
+      if (hasWidget(input)) {
+        continue;
+      }
       if (!input.link) {
-        this.removeInput(index);
-        changed = true;
-      } else {
-        const node = getConnectedInputNodesAndFilterPassThroughs(
-          this,
-          this,
-          index,
-          this.inputsPassThroughFollowing,
-        )[0];
-        const newName = node?.title || "";
-        if (input.name !== newName) {
-          input.name = node?.title || "";
+        // An unlinked slot must not keep the name of whatever used to feed it. The rename below
+        // only runs for linked slots, so without this a disconnected node's title stays on the
+        // slot and is drawn as if it were still connected.
+        if (input.name) {
+          input.name = "";
           changed = true;
         }
+        // Keep exactly one free slot; drop the spares.
+        const freeBefore = (this.inputs ?? [])
+          .slice(0, index)
+          .filter((i) => !hasWidget(i) && !i.link).length;
+        if (freeBefore > 0) {
+          this.removeInput(index);
+          changed = true;
+        }
+        continue;
+      }
+      const node = getConnectedInputNodesAndFilterPassThroughs(
+        this,
+        this,
+        index,
+        this.inputsPassThroughFollowing,
+      )[0];
+      const newName = node?.title || "";
+      if (input.name !== newName) {
+        input.name = node?.title || "";
+        changed = true;
       }
     }
     return changed;
@@ -128,16 +152,18 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
     }
     let dirty = false;
 
-    // When we add/remove widgets, litegraph is going to mess up the size, so we
-    // store it so we can retrieve it in computeSize. Hacky..
-    (this as any)._tempWidth = this.size[0];
-
     dirty = this.stabilizeInputsOutputs();
     const linkedNodes = getConnectedInputNodesAndFilterPassThroughs(this);
     dirty = this.handleLinkedNodesStabilization(linkedNodes) || dirty;
 
     // Only mark dirty if something's changed.
     if (dirty) {
+      // Row slots take part in the node's slot layout even though they are painted as widgets,
+      // so adding or removing one shifts where every following slot is drawn. The platform only
+      // recomputes that when it sees this flag, and it sets the flag itself when *it* changes the
+      // widget list — not when we do. Without it the slots keep their old positions until the
+      // node is rebuilt (a reload), which is the gap that showed up as rows drifting apart.
+      (this as any)._widgetSlotsDirty = true;
       this.graph.setDirtyCanvas(true, true);
     }
 
@@ -180,7 +206,6 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
   }
 
   override removeInput(slot: number) {
-    (this as any)._tempWidth = this.size[0];
     return super.removeInput(slot);
   }
 
@@ -189,7 +214,6 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
     type: ISlotType,
     extra_info?: TProperties | undefined,
   ): INodeInputSlot & TProperties {
-    (this as any)._tempWidth = this.size[0];
     return super.addInput(name, type, extra_info);
   }
 
@@ -202,39 +226,33 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
   ):
     | IBaseWidget<string | number | boolean | object | null | undefined, string, IWidgetOptions<unknown>>
     | WidgetTypeMap[Type] {
-    (this as any)._tempWidth = this.size[0];
     return super.addWidget(type, name, value, callback, options);
   }
 
   override removeWidget(widget: IBaseWidget | IWidget | number | undefined): void {
-    (this as any)._tempWidth = this.size[0];
     super.removeWidget(widget);
   }
 
+  /**
+   * Reports only the space the content needs, exactly as the platform's own `computeSize` does.
+   *
+   * Neither the node's current width nor its current height belongs in here. The canvas treats
+   * this as a *minimum* — a drag may not go below it — and `expandToFitContent` applies it with
+   * `Math.max`, so folding the current size in would pin the node: a drag could never shrink it,
+   * and every call would just return the size it already had.
+   *
+   * The size a user picks survives on its own: it is part of the node's serialised `size`, which
+   * the platform restores before anything here runs.
+   */
   override computeSize(out: Point) {
-    let size = super.computeSize(out) as [number, number];
-    if ((this as any)._tempWidth) {
-      size[0] = (this as any)._tempWidth;
-      // We sometimes get repeated calls to compute size, so debounce before clearing.
-      this.debouncerTempWidth && clearTimeout(this.debouncerTempWidth);
-      this.debouncerTempWidth = setTimeout(() => {
-        (this as any)._tempWidth = null;
-      }, 32);
-    }
-    // Keep a taller, user-resized node tall. computeSize only reports the space the
-    // content needs, so returning that alone snaps the node back after a reload.
-    // Grow when rows need more room, never shrink below what the user chose.
-    if (!this.flags?.collapsed) {
-      size[1] = Math.max(size[1], this.size?.[1] ?? 0);
-    }
+    const size = super.computeSize(out) as [number, number];
+
     // If we're collapsed, then subtract the total calculated height of the other input slots.
     if (this.properties["collapse_connections"]) {
       const rows = Math.max(this.inputs?.length || 0, this.outputs?.length || 0, 1) - 1;
       size[1] = size[1] - rows * LiteGraph.NODE_SLOT_HEIGHT;
     }
-    setTimeout(() => {
-      this.graph?.setDirtyCanvas(true, true);
-    }, 16);
+
     return size;
   }
 

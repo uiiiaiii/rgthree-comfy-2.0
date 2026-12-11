@@ -2,8 +2,11 @@ import { app } from "../../scripts/app.js";
 import { RgthreeBaseVirtualNode } from "./base_node.js";
 import { NodeTypesString } from "./constants.js";
 import { SERVICE as FAST_GROUPS_SERVICE } from "./services/fast_groups_service.js";
-import { ROW_MARK } from "./node_mode_toggle_row.js";
 import { changeModeOfNodes, getGroupNodes } from "./utils.js";
+import { syncNavArrows } from "./nav_support.js";
+import { drawNavArrow, isOnNavArrow } from "./node_mode_toggle_row.js";
+import { scheduleNavButton } from "./nav_button.js";
+import { watchNodeMode } from "./mode_watch.js";
 const PROPERTY_SORT = "sort";
 const PROPERTY_SORT_CUSTOM_ALPHA = "customSortAlphabet";
 const PROPERTY_MATCH_COLORS = "matchColors";
@@ -22,10 +25,9 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
         super(title);
         this.modeOn = LiteGraph.ALWAYS;
         this.modeOff = LiteGraph.NEVER;
-        this.debouncerTempWidth = 0;
-        this.tempSize = null;
         this.serialize_widgets = false;
         this.helpActions = "mute and unmute";
+        this.installArrowOverlay();
         this.properties[PROPERTY_MATCH_COLORS] = "";
         this.properties[PROPERTY_MATCH_TITLE] = "";
         this.properties[PROPERTY_SHOW_NAV] = true;
@@ -60,6 +62,11 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
             }
             return result;
         };
+    }
+    configure(info) {
+        super.configure(info);
+        this.refreshWidgets();
+        queueMicrotask(() => this.refreshWidgets());
     }
     onAdded(graph) {
         FAST_GROUPS_SERVICE.addFastGroupNode(this);
@@ -164,19 +171,21 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
             const groupKey = getFastGroupKey(group);
             let widget = this.widgets.find((w) => w.fastGroupKey === groupKey);
             if (!widget) {
-                this.tempSize = [...this.size];
                 widget = createFastGroupsToggleRowWidget(group, this, groupKey);
-                this.setSize(this.computeSize());
+                const needed = this.computeSize();
+                this.setSize([this.size[0], Math.max(this.size[1], needed[1])]);
                 isDirty = true;
             }
             widget.group = group;
-            if (widget.label != widgetLabel) {
-                widget.label = widgetLabel;
+            if (widget.name != widgetLabel) {
+                widget.name = widgetLabel;
                 isDirty = true;
             }
             if (group.rgthree_hasAnyActiveNode != null &&
-                widget.toggled != group.rgthree_hasAnyActiveNode) {
-                widget.toggled = group.rgthree_hasAnyActiveNode;
+                widget.value != group.rgthree_hasAnyActiveNode) {
+                if (!((_e = widget.isDrivenByLink) === null || _e === void 0 ? void 0 : _e.call(widget))) {
+                    widget.value = group.rgthree_hasAnyActiveNode;
+                }
                 isDirty = true;
             }
             if (this.widgets[index] !== widget) {
@@ -185,7 +194,6 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
                 isDirty = true;
             }
             if (isDirty) {
-                (_f = (_e = widget.element) === null || _e === void 0 ? void 0 : _e.rgthreeApi) === null || _f === void 0 ? void 0 : _f.updateView();
                 this.setDirtyCanvas(true, false);
             }
             index++;
@@ -193,51 +201,66 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
         while ((this.widgets || [])[index]) {
             this.removeWidget(index);
         }
+        syncNavArrows(this, !!((_f = this.properties) === null || _f === void 0 ? void 0 : _f[PROPERTY_SHOW_NAV]));
+    }
+    onPointerDown(pointer, node, canvas) {
+        var _a, _b, _c, _d;
+        var _e, _f, _g, _h, _j;
+        if (!((_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV])) {
+            return false;
+        }
+        const graphMouse = canvas === null || canvas === void 0 ? void 0 : canvas.graph_mouse;
+        if (!Array.isArray(graphMouse) || graphMouse.length < 2) {
+            return false;
+        }
+        const nodePos = (_e = node === null || node === void 0 ? void 0 : node.pos) !== null && _e !== void 0 ? _e : [0, 0];
+        const pos = [
+            graphMouse[0] - nodePos[0],
+            graphMouse[1] - nodePos[1],
+        ];
+        const width = (_f = (_b = node === null || node === void 0 ? void 0 : node.size) === null || _b === void 0 ? void 0 : _b[0]) !== null && _f !== void 0 ? _f : this.size[0];
+        const height = (_g = (_c = globalThis.LiteGraph) === null || _c === void 0 ? void 0 : _c.NODE_WIDGET_HEIGHT) !== null && _g !== void 0 ? _g : 20;
+        for (const row of (_h = this.widgets) !== null && _h !== void 0 ? _h : []) {
+            const widget = row;
+            if (!((_j = widget.nodeKey) !== null && _j !== void 0 ? _j : widget.fastGroupKey))
+                continue;
+            const top = typeof widget.last_y === "number" ? widget.last_y : null;
+            if (top == null)
+                continue;
+            if (!isOnNavArrow(pos, width, top, height))
+                continue;
+            (_d = widget.jumpToTarget) === null || _d === void 0 ? void 0 : _d.call(widget);
+            return true;
+        }
+        return false;
     }
     computeSize(out) {
-        var _a, _b;
-        var _c;
-        let size = super.computeSize(out);
-        if (this.tempSize) {
-            size[0] = Math.max(this.tempSize[0], size[0]);
-            this.debouncerTempWidth && clearTimeout(this.debouncerTempWidth);
-            this.debouncerTempWidth = setTimeout(() => {
-                this.tempSize = null;
-            }, 32);
-        }
-        if (!((_a = this.flags) === null || _a === void 0 ? void 0 : _a.collapsed)) {
-            size[1] = Math.max(size[1], (_c = (_b = this.size) === null || _b === void 0 ? void 0 : _b[1]) !== null && _c !== void 0 ? _c : 0);
-        }
-        setTimeout(() => {
-            var _a;
-            (_a = this.graph) === null || _a === void 0 ? void 0 : _a.setDirtyCanvas(true, true);
-        }, 16);
-        return size;
+        return super.computeSize(out);
     }
     async handleAction(action) {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _m, _o;
+        var _a, _b, _c, _d, _e, _f, _g;
         if (action === "Mute all" || action === "Bypass all") {
             const alwaysOne = ((_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_RESTRICTION]) === "always one";
             for (const [index, widget] of this.widgets.entries()) {
-                (_c = (_b = widget === null || widget === void 0 ? void 0 : widget.element) === null || _b === void 0 ? void 0 : _b.rgthreeApi) === null || _c === void 0 ? void 0 : _c.doModeChange(alwaysOne && !index ? true : false, true);
+                (_b = widget === null || widget === void 0 ? void 0 : widget.doModeChange) === null || _b === void 0 ? void 0 : _b.call(widget, alwaysOne && !index ? true : false, true);
             }
         }
         else if (action === "Enable all") {
             const onlyOne = this.getPropString(PROPERTY_RESTRICTION, '').includes(" one");
             for (const [index, widget] of this.widgets.entries()) {
-                (_e = (_d = widget === null || widget === void 0 ? void 0 : widget.element) === null || _d === void 0 ? void 0 : _d.rgthreeApi) === null || _e === void 0 ? void 0 : _e.doModeChange(onlyOne && index > 0 ? false : true, true);
+                (_c = widget === null || widget === void 0 ? void 0 : widget.doModeChange) === null || _c === void 0 ? void 0 : _c.call(widget, onlyOne && index > 0 ? false : true, true);
             }
         }
         else if (action === "Toggle all") {
             const onlyOne = this.getPropString(PROPERTY_RESTRICTION, '').includes(" one");
             let foundOne = false;
             for (const [index, widget] of this.widgets.entries()) {
-                let newValue = onlyOne && foundOne ? false : !((_g = (_f = widget.element) === null || _f === void 0 ? void 0 : _f.rgthreeApi) === null || _g === void 0 ? void 0 : _g.toggled);
+                let newValue = onlyOne && foundOne ? false : !widget.value;
                 foundOne = foundOne || newValue;
-                (_j = (_h = widget === null || widget === void 0 ? void 0 : widget.element) === null || _h === void 0 ? void 0 : _h.rgthreeApi) === null || _j === void 0 ? void 0 : _j.doModeChange(newValue, true);
+                (_d = widget === null || widget === void 0 ? void 0 : widget.doModeChange) === null || _d === void 0 ? void 0 : _d.call(widget, newValue, true);
             }
-            if (!foundOne && ((_k = this.properties) === null || _k === void 0 ? void 0 : _k[PROPERTY_RESTRICTION]) === "always one") {
-                (_o = (_m = (_l = this.widgets[this.widgets.length - 1]) === null || _l === void 0 ? void 0 : _l.element) === null || _m === void 0 ? void 0 : _m.rgthreeApi) === null || _o === void 0 ? void 0 : _o.doModeChange(true, true);
+            if (!foundOne && ((_e = this.properties) === null || _e === void 0 ? void 0 : _e[PROPERTY_RESTRICTION]) === "always one") {
+                (_g = (_f = this.widgets[this.widgets.length - 1]) === null || _f === void 0 ? void 0 : _f.doModeChange) === null || _g === void 0 ? void 0 : _g.call(_f, true, true);
             }
         }
     }
@@ -311,6 +334,32 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
         </li>
       </ul>`;
     }
+    installArrowOverlay() {
+        var _a;
+        const base = (_a = this.drawWidgets) === null || _a === void 0 ? void 0 : _a.bind(this);
+        if (!base) {
+            return;
+        }
+        this.drawWidgets = (ctx, options) => {
+            var _a, _b, _c;
+            var _d, _e, _f;
+            base(ctx, options);
+            if (!((_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV]) || ((_b = globalThis.LiteGraph) === null || _b === void 0 ? void 0 : _b.vueNodesMode)) {
+                return;
+            }
+            const width = this.size[0];
+            const height = (_d = (_c = globalThis.LiteGraph) === null || _c === void 0 ? void 0 : _c.NODE_WIDGET_HEIGHT) !== null && _d !== void 0 ? _d : 20;
+            for (const row of (_e = this.widgets) !== null && _e !== void 0 ? _e : []) {
+                const widget = row;
+                if (!((_f = widget.nodeKey) !== null && _f !== void 0 ? _f : widget.fastGroupKey))
+                    continue;
+                const top = typeof widget.last_y === "number" ? widget.last_y : null;
+                if (top == null)
+                    continue;
+                drawNavArrow(ctx, widget, width, top, height);
+            }
+        };
+    }
 }
 BaseFastGroupsModeChanger.type = NodeTypesString.FAST_GROUPS_MUTER;
 BaseFastGroupsModeChanger.title = NodeTypesString.FAST_GROUPS_MUTER;
@@ -345,246 +394,109 @@ export class FastGroupsMuter extends BaseFastGroupsModeChanger {
 FastGroupsMuter.type = NodeTypesString.FAST_GROUPS_MUTER;
 FastGroupsMuter.title = NodeTypesString.FAST_GROUPS_MUTER;
 FastGroupsMuter.exposedActions = ["Bypass all", "Enable all", "Toggle all"];
-function createFastGroupsToggleRowWidget(group, node, fastGroupKey) {
-    const element = document.createElement("div");
-    element.classList.add(ROW_MARK);
-    Object.assign(element.style, {
-        display: "flex",
-        alignItems: "center",
-        boxSizing: "border-box",
-        width: "100%",
-        height: "24px",
-        flex: "0 0 auto",
-        userSelect: "none",
-        cursor: "pointer",
-    });
-    element.addEventListener("pointerdown", (event) => event.stopPropagation());
-    element.addEventListener("dblclick", (event) => event.stopPropagation());
-    const bar = document.createElement("div");
-    Object.assign(bar.style, {
-        display: "flex",
-        alignItems: "center",
-        gap: "8px",
-        boxSizing: "border-box",
-        flex: "1 1 auto",
-        minWidth: "0",
-        width: "100%",
-        height: "24px",
-        padding: "0 8px",
-        borderRadius: "6px",
-        background: "var(--input, #313235)",
-        color: "var(--foreground, #eee)",
-        font: "12px Arial",
-        cursor: "pointer",
-    });
-    const labelEl = document.createElement("span");
-    Object.assign(labelEl.style, {
-        flex: "1",
-        minWidth: "0",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        whiteSpace: "nowrap",
-        pointerEvents: "auto",
-    });
-    const toggleEl = document.createElement("button");
-    toggleEl.type = "button";
-    Object.assign(toggleEl.style, {
-        display: "flex",
-        alignItems: "center",
-        justifyContent: "center",
-        gap: "6px",
-        width: "52px",
-        minWidth: "52px",
-        maxWidth: "52px",
-        height: "18px",
-        minHeight: "18px",
-        maxHeight: "18px",
-        flex: "0 0 52px",
-        padding: "0",
-        boxSizing: "border-box",
-        borderRadius: "999px",
-        border: "1px solid transparent",
-        background: "transparent",
-        cursor: "pointer",
-        font: "11px Arial",
-        transition: "filter .12s ease",
-    });
-    const toggleText = document.createElement("span");
-    toggleText.style.pointerEvents = "none";
-    const toggleDot = document.createElement("span");
-    Object.assign(toggleDot.style, {
-        width: "10px",
-        height: "10px",
-        borderRadius: "50%",
-        flex: "0 0 auto",
-        pointerEvents: "none",
-        transition: "background .12s ease",
-    });
-    toggleEl.append(toggleText, toggleDot);
-    const navEl = document.createElement("button");
-    navEl.type = "button";
-    navEl.textContent = "➜";
-    navEl.title = "Go to group";
-    Object.assign(navEl.style, {
-        width: "18px",
-        height: "18px",
-        padding: "0 0 0 6px",
-        border: "0",
-        background: "transparent",
-        fontSize: "13px",
-        lineHeight: "18px",
-        cursor: "pointer",
-        transition: "filter .12s ease",
-    });
-    for (const btn of [toggleEl, navEl]) {
-        btn.addEventListener("pointerenter", () => (btn.style.filter = "brightness(1.35)"));
-        btn.addEventListener("pointerleave", () => (btn.style.filter = ""));
+function jumpToGroup(node, group) {
+    var _a, _b, _c;
+    var _d, _e;
+    const canvas = (_d = (_a = node === null || node === void 0 ? void 0 : node.graph) === null || _a === void 0 ? void 0 : _a.canvas) !== null && _d !== void 0 ? _d : (_b = globalThis.app) === null || _b === void 0 ? void 0 : _b.canvas;
+    const bounds = group === null || group === void 0 ? void 0 : group._bounding;
+    if (!(canvas === null || canvas === void 0 ? void 0 : canvas.ds) || !bounds || bounds.length < 4) {
+        return;
     }
-    bar.append(labelEl, toggleEl, navEl);
-    element.append(bar);
-    const widget = node.addDOMWidget(`RGTHREE_TOGGLE_AND_NAV_${fastGroupKey}`, "RGTHREE_FAST_GROUP", element, { serialize: false, getMinHeight: () => 24 });
-    widget.computeSize = (width) => [width, 24];
+    const [x, y, width, height] = bounds;
+    if (![x, y, width, height].every((n) => Number.isFinite(n))) {
+        return;
+    }
+    const scale = (_e = canvas.ds.scale) !== null && _e !== void 0 ? _e : 1;
+    canvas.ds.offset = [
+        canvas.canvas.width / (2 * scale) - (x + width / 2),
+        canvas.canvas.height / (2 * scale) - (y + height / 2),
+    ];
+    (_c = canvas.setDirty) === null || _c === void 0 ? void 0 : _c.call(canvas, true, true);
+}
+function createFastGroupsToggleRowWidget(group, node, fastGroupKey) {
+    var _a, _b;
+    const label = `Enable ${group.title}`;
+    const widget = node.addWidget("toggle", label, (_a = group.rgthree_hasAnyActiveNode) !== null && _a !== void 0 ? _a : false, (value) => {
+        widget.doModeChange(value);
+    }, { serialize: false });
+    if (!widget) {
+        return null;
+    }
     widget.fastGroupKey = fastGroupKey;
     widget.group = group;
-    const state = { label: "", toggled: false };
-    const isVueRenderer = !!document.querySelector("[data-node-id]");
-    const api = {
-        state,
-        get label() {
-            return state.label;
-        },
-        set label(v) {
-            state.label = v;
-        },
-        get toggled() {
-            return state.toggled;
-        },
-        set toggled(v) {
-            state.toggled = v;
-            api.updateView();
-        },
-        updateView: () => {
-            var _a;
-            const isVue = isVueRenderer;
-            if (isVue) {
-                bar.style.background = "var(--input, #313235)";
-                bar.style.border = "0";
-                bar.style.borderRadius = "6px";
-                labelEl.style.color = "var(--foreground, #eee)";
-                navEl.style.color = "var(--muted-foreground, #9ca3af)";
-                navEl.style.borderLeft = "1px solid var(--border, #3c3d42)";
-                toggleEl.style.background = state.toggled ? "rgba(137,153,170,.22)" : "rgba(0,0,0,.28)";
-                toggleEl.style.borderColor = state.toggled ? "#89A" : "var(--border, #3c3d42)";
-            }
-            else {
-                bar.style.background = LiteGraph.WIDGET_BGCOLOR;
-                bar.style.border = `1px solid ${LiteGraph.WIDGET_OUTLINE_COLOR}`;
-                bar.style.borderRadius = "12px";
-                labelEl.style.color = LiteGraph.WIDGET_TEXT_COLOR;
-                navEl.style.color = "#89A";
-                navEl.style.borderLeft = `1px solid ${LiteGraph.WIDGET_OUTLINE_COLOR}`;
-                toggleEl.style.background = state.toggled ? "rgba(137,153,170,.25)" : "rgba(0,0,0,.35)";
-                toggleEl.style.borderColor = state.toggled ? "#89A" : LiteGraph.WIDGET_OUTLINE_COLOR;
-            }
-            labelEl.textContent = state.label;
-            element.title = state.label;
-            toggleText.textContent = state.toggled ? "yes" : "no";
-            toggleText.style.color = state.toggled
-                ? (isVue ? "var(--foreground, #eee)" : LiteGraph.WIDGET_TEXT_COLOR)
-                : (isVue ? "var(--muted-foreground, #b6bcc6)" : LiteGraph.WIDGET_SECONDARY_TEXT_COLOR);
-            toggleDot.style.background = state.toggled ? "#9fc0e8" : "#6b7280";
-            toggleDot.style.boxShadow = state.toggled ? "0 0 6px rgba(159,192,232,.8)" : "none";
-            toggleEl.setAttribute("aria-pressed", String(state.toggled));
-            navEl.style.display = ((_a = node.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV]) === false ? "none" : "";
-        },
-        doModeChange: (force, skipOtherNodeCheck) => {
-            var _a, _b, _c;
-            widget.group.recomputeInsideNodes();
-            const hasAnyActiveNodes = getGroupNodes(widget.group).some((n) => n.mode === LiteGraph.ALWAYS);
-            let newValue = force != null ? force : !hasAnyActiveNodes;
-            if (skipOtherNodeCheck !== true) {
-                if (newValue && node.getPropString(PROPERTY_RESTRICTION, "").includes(" one")) {
-                    for (const other of node.widgets) {
-                        const otherApi = (_a = other.element) === null || _a === void 0 ? void 0 : _a.rgthreeApi;
-                        if (typeof (otherApi === null || otherApi === void 0 ? void 0 : otherApi.doModeChange) === "function")
-                            otherApi.doModeChange(false, true);
+    widget.inputSlot = (_b = node.addInput(fastGroupKey, "BOOLEAN", { widget, label })) !== null && _b !== void 0 ? _b : null;
+    widget.doModeChange = (force, skipOtherNodeCheck) => {
+        var _a;
+        widget.group.recomputeInsideNodes();
+        const hasAnyActiveNodes = getGroupNodes(widget.group).some((n) => n.mode === LiteGraph.ALWAYS);
+        let newValue = force != null ? force : !hasAnyActiveNodes;
+        if (skipOtherNodeCheck !== true) {
+            if (newValue && node.getPropString(PROPERTY_RESTRICTION, "").includes(" one")) {
+                for (const other of node.widgets) {
+                    if (other !== widget && typeof other.doModeChange === "function") {
+                        other.doModeChange(false, true);
                     }
                 }
-                else if (!newValue && ((_b = node.properties) === null || _b === void 0 ? void 0 : _b[PROPERTY_RESTRICTION]) === "always one") {
-                    newValue = node.widgets.every((other) => { var _a, _b; return other === widget || !((_b = (_a = other.element) === null || _a === void 0 ? void 0 : _a.rgthreeApi) === null || _b === void 0 ? void 0 : _b.toggled); });
-                }
             }
-            changeModeOfNodes(getGroupNodes(widget.group), newValue ? node.modeOn : node.modeOff);
-            widget.group.rgthree_hasAnyActiveNode = newValue;
-            api.toggled = newValue;
-            (_c = widget.group.graph) === null || _c === void 0 ? void 0 : _c.setDirtyCanvas(true, false);
-        },
-        toggle: (value) => {
-            value = value == null ? !state.toggled : value;
-            if (value !== state.toggled)
-                api.doModeChange();
-        },
-        serializeValue: () => ({ toggled: state.toggled }),
+            else if (!newValue && ((_a = node.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_RESTRICTION]) === "always one") {
+                newValue = node.widgets.every((other) => other === widget || !other.value);
+            }
+        }
+        changeModeOfNodes(getGroupNodes(widget.group), newValue ? node.modeOn : node.modeOff);
+        widget.group.rgthree_hasAnyActiveNode = newValue;
+        widget.value = newValue;
     };
-    element.rgthreeApi = api;
-    Object.defineProperty(widget, "label", {
-        get: () => state.label,
-        set: (v) => {
-            state.label = v;
-        },
-        configurable: true,
-    });
-    Object.defineProperty(widget, "toggled", {
-        get: () => state.toggled,
-        set: (v) => {
-            api.toggled = v;
-        },
-        configurable: true,
-    });
-    toggleEl.addEventListener("click", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        api.toggle();
-    });
-    element.addEventListener("click", (event) => {
-        if (event.target === navEl || navEl.contains(event.target))
+    widget.isDrivenByLink = () => {
+        var _a, _b;
+        const index = (_a = node.inputs) === null || _a === void 0 ? void 0 : _a.indexOf(widget.inputSlot);
+        if (index == null || index < 0)
+            return false;
+        return ((_b = node.getInputLink) === null || _b === void 0 ? void 0 : _b.call(node, index)) != null;
+    };
+    widget.jumpToTarget = () => jumpToGroup(node, widget.group);
+    scheduleNavButton(node, widget, () => { var _a; return !!((_a = node.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV]); });
+    const syncFromGroup = () => {
+        const active = getGroupNodes(group).some((n) => n.mode === node.modeOn);
+        group.rgthree_hasAnyActiveNode = active;
+        if (widget.value === active) {
             return;
-        event.preventDefault();
-        event.stopPropagation();
-        api.toggle();
-    });
-    element.addEventListener("pointerenter", () => {
-        element.style.filter = "brightness(1.08)";
-    });
-    element.addEventListener("pointerleave", () => {
-        element.style.filter = "";
-    });
-    navEl.addEventListener("click", (event) => {
-        var _a;
-        event.preventDefault();
-        event.stopPropagation();
-        const canvas = app.canvas;
-        canvas.centerOnNode(widget.group);
-        const zoomCurrent = ((_a = canvas.ds) === null || _a === void 0 ? void 0 : _a.scale) || 1;
-        const zoomX = canvas.canvas.width / widget.group._size[0] - 0.02;
-        const zoomY = canvas.canvas.height / widget.group._size[1] - 0.02;
-        canvas.setZoom(Math.min(zoomCurrent, zoomX, zoomY), [
-            canvas.canvas.width / 2,
-            canvas.canvas.height / 2,
-        ]);
-        canvas.setDirty(true, true);
-    });
-    api.updateView();
+        }
+        widget.value = active;
+    };
+    widget.watchGroupMembers = () => {
+        for (const member of getGroupNodes(group)) {
+            watchNodeMode(member, syncFromGroup);
+        }
+    };
+    widget.watchGroupMembers();
+    widget.onPointerDown = (pointer, host, canvas) => {
+        var _a, _b, _c;
+        var _d, _e, _f, _g;
+        if (!((_a = node.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV])) {
+            return false;
+        }
+        const graphMouse = canvas === null || canvas === void 0 ? void 0 : canvas.graph_mouse;
+        if (!Array.isArray(graphMouse) || graphMouse.length < 2) {
+            return false;
+        }
+        const nodePos = (_d = host === null || host === void 0 ? void 0 : host.pos) !== null && _d !== void 0 ? _d : [0, 0];
+        const pos = [
+            graphMouse[0] - nodePos[0],
+            graphMouse[1] - nodePos[1],
+        ];
+        const width = (_e = (_b = host === null || host === void 0 ? void 0 : host.size) === null || _b === void 0 ? void 0 : _b[0]) !== null && _e !== void 0 ? _e : node.size[0];
+        const height = (_f = (_c = globalThis.LiteGraph) === null || _c === void 0 ? void 0 : _c.NODE_WIDGET_HEIGHT) !== null && _f !== void 0 ? _f : 20;
+        if (!isOnNavArrow(pos, width, (_g = widget.last_y) !== null && _g !== void 0 ? _g : 0, height)) {
+            return false;
+        }
+        widget.jumpToTarget();
+        return true;
+    };
     return widget;
 }
 app.registerExtension({
     name: "rgthree.FastGroupsMuter",
     registerCustomNodes() {
         FastGroupsMuter.setUp();
-    },
-    loadedGraphNode(node) {
-        if (node.type == FastGroupsMuter.title) {
-            node.tempSize = [...node.size];
-        }
     },
 });

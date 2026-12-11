@@ -272,7 +272,6 @@ app.registerExtension({
     },
     loadedGraphNode(node) {
         if (node.type == FastActionsButton.title) {
-            node._tempWidth = node.size[0];
         }
     },
 });

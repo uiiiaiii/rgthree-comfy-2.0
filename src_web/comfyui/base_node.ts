@@ -15,7 +15,9 @@ import {app} from "scripts/app.js";
 import {ComfyWidgets} from "scripts/widgets.js";
 import {SERVICE as KEY_EVENT_SERVICE} from "./services/key_events_services.js";
 import {LogLevel, rgthree} from "./rgthree.js";
-import {addHelpMenuItem} from "./utils.js";
+import {addHelpMenuItem, isVueNodesMode} from "./utils.js";
+import {getPropertySpecs} from "./node_properties.js";
+import {showPropertiesDialog} from "./properties_dialog.js";
 import {RgthreeHelpDialog} from "rgthree/common/dialog.js";
 import {
   importIndividualNodesInnerOnDragDrop,
@@ -372,7 +374,41 @@ export abstract class RgthreeBaseNode extends LGraphNode {
     if (help) {
       addHelpMenuItem(this, help, options);
     }
+    this.addPropertiesMenuItem(options);
     return [];
+  }
+
+  /**
+   * Adds this pack's own settings entry — Nodes 2.0 only.
+   *
+   * The classic canvas still offers its own "属性" / "属性面板", which read `node.properties`
+   * directly. Showing this entry there as well would give the same settings two editors, so it
+   * is left out and the platform's own UI is used instead. Nodes 2.0 dropped those entries,
+   * which is exactly the gap this fills.
+   */
+  private addPropertiesMenuItem(options: (IContextMenuValue<unknown> | null)[]) {
+    if (!isVueNodesMode()) {
+      return;
+    }
+    if (!getPropertySpecs(this).length) {
+      return;
+    }
+
+    const entry = {
+      content: "RG Properties",
+      isRgthree: true,
+      callback: () => {
+        showPropertiesDialog(this);
+      },
+    } as unknown as IContextMenuValue<unknown>;
+
+    // Keep it with the other rgthree entries rather than at the very top.
+    const index = options.findIndex((option) => (option as any)?.isRgthree);
+    if (index >= 0) {
+      options.splice(index, 0, entry);
+    } else {
+      options.push(null, entry);
+    }
   }
 }
 

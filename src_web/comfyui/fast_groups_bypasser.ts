@@ -29,10 +29,5 @@ app.registerExtension({
   name: "rgthree.FastGroupsBypasser",
   registerCustomNodes() {
     FastGroupsBypasser.setUp();
-  },
-  loadedGraphNode(node: FastGroupsBypasser) {
-    if (node.type == FastGroupsBypasser.title) {
-      node.tempSize = [...node.size] as Size;
-    }
-  },
+  },
 });

@@ -43,9 +43,4 @@ app.registerExtension({
   registerCustomNodes() {
     MuterNode.setUp();
   },
-  loadedGraphNode(node: LGraphNode) {
-    if (node.type == MuterNode.title) {
-      (node as any)._tempWidth = node.size[0];
-    }
-  },
 });

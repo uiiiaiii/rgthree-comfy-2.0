@@ -354,7 +354,6 @@ app.registerExtension({
   },
   loadedGraphNode(node: LGraphNode) {
     if (node.type == FastActionsButton.title) {
-      (node as FastActionsButton)._tempWidth = node.size[0];
     }
   },
 });

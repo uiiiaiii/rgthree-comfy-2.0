@@ -8,7 +8,6 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
         super(title);
         this.isVirtualNode = true;
         this.inputsPassThroughFollowing = PassThroughFollowing.NONE;
-        this.debouncerTempWidth = 0;
         this.schedulePromise = null;
     }
     onConstructed() {
@@ -38,26 +37,38 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
         return this.schedulePromise;
     }
     stabilizeInputsOutputs() {
-        var _a;
+        var _a, _b;
         let changed = false;
-        const hasEmptyInput = !((_a = this.inputs[this.inputs.length - 1]) === null || _a === void 0 ? void 0 : _a.link);
-        if (!hasEmptyInput) {
+        const hasWidget = (input) => !!(input === null || input === void 0 ? void 0 : input.widget);
+        const freeInputs = ((_a = this.inputs) !== null && _a !== void 0 ? _a : []).filter((input) => !hasWidget(input));
+        if (!freeInputs.some((input) => !input.link)) {
             this.addInput("", "*");
             changed = true;
         }
-        for (let index = this.inputs.length - 2; index >= 0; index--) {
+        for (let index = this.inputs.length - 1; index >= 0; index--) {
             const input = this.inputs[index];
-            if (!input.link) {
-                this.removeInput(index);
-                changed = true;
+            if (hasWidget(input)) {
+                continue;
             }
-            else {
-                const node = getConnectedInputNodesAndFilterPassThroughs(this, this, index, this.inputsPassThroughFollowing)[0];
-                const newName = (node === null || node === void 0 ? void 0 : node.title) || "";
-                if (input.name !== newName) {
-                    input.name = (node === null || node === void 0 ? void 0 : node.title) || "";
+            if (!input.link) {
+                if (input.name) {
+                    input.name = "";
                     changed = true;
                 }
+                const freeBefore = ((_b = this.inputs) !== null && _b !== void 0 ? _b : [])
+                    .slice(0, index)
+                    .filter((i) => !hasWidget(i) && !i.link).length;
+                if (freeBefore > 0) {
+                    this.removeInput(index);
+                    changed = true;
+                }
+                continue;
+            }
+            const node = getConnectedInputNodesAndFilterPassThroughs(this, this, index, this.inputsPassThroughFollowing)[0];
+            const newName = (node === null || node === void 0 ? void 0 : node.title) || "";
+            if (input.name !== newName) {
+                input.name = (node === null || node === void 0 ? void 0 : node.title) || "";
+                changed = true;
             }
         }
         return changed;
@@ -67,11 +78,11 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
             return;
         }
         let dirty = false;
-        this._tempWidth = this.size[0];
         dirty = this.stabilizeInputsOutputs();
         const linkedNodes = getConnectedInputNodesAndFilterPassThroughs(this);
         dirty = this.handleLinkedNodesStabilization(linkedNodes) || dirty;
         if (dirty) {
+            this._widgetSlotsDirty = true;
             this.graph.setDirtyCanvas(true, true);
         }
     }
@@ -96,43 +107,24 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
         this.scheduleStabilizeWidgets();
     }
     removeInput(slot) {
-        this._tempWidth = this.size[0];
         return super.removeInput(slot);
     }
     addInput(name, type, extra_info) {
-        this._tempWidth = this.size[0];
         return super.addInput(name, type, extra_info);
     }
     addWidget(type, name, value, callback, options) {
-        this._tempWidth = this.size[0];
         return super.addWidget(type, name, value, callback, options);
     }
     removeWidget(widget) {
-        this._tempWidth = this.size[0];
         super.removeWidget(widget);
     }
     computeSize(out) {
-        var _a, _b, _c, _d;
-        var _e;
-        let size = super.computeSize(out);
-        if (this._tempWidth) {
-            size[0] = this._tempWidth;
-            this.debouncerTempWidth && clearTimeout(this.debouncerTempWidth);
-            this.debouncerTempWidth = setTimeout(() => {
-                this._tempWidth = null;
-            }, 32);
-        }
-        if (!((_a = this.flags) === null || _a === void 0 ? void 0 : _a.collapsed)) {
-            size[1] = Math.max(size[1], (_e = (_b = this.size) === null || _b === void 0 ? void 0 : _b[1]) !== null && _e !== void 0 ? _e : 0);
-        }
+        var _a, _b;
+        const size = super.computeSize(out);
         if (this.properties["collapse_connections"]) {
-            const rows = Math.max(((_c = this.inputs) === null || _c === void 0 ? void 0 : _c.length) || 0, ((_d = this.outputs) === null || _d === void 0 ? void 0 : _d.length) || 0, 1) - 1;
+            const rows = Math.max(((_a = this.inputs) === null || _a === void 0 ? void 0 : _a.length) || 0, ((_b = this.outputs) === null || _b === void 0 ? void 0 : _b.length) || 0, 1) - 1;
             size[1] = size[1] - rows * LiteGraph.NODE_SLOT_HEIGHT;
         }
-        setTimeout(() => {
-            var _a;
-            (_a = this.graph) === null || _a === void 0 ? void 0 : _a.setDirtyCanvas(true, true);
-        }, 16);
         return size;
     }
     onConnectOutput(outputIndex, inputType, inputSlot, inputNode, inputIndex) {

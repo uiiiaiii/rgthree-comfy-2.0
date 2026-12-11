@@ -255,7 +255,7 @@ export function setConnectionsLayout(node: TLGraphNode, newLayout: [string, stri
 }
 
 /** True when the Vue (Nodes 2.0) renderer is active. */
-function isVueNodesMode(): boolean {
+export function isVueNodesMode(): boolean {
   return !!(globalThis as any).LiteGraph?.vueNodesMode;
 }
 
@@ -392,6 +392,19 @@ export function getConnectionPosForLayout(
     console.log("No connection found.. weird", isInput, slotNumber);
     return out;
   }
+  // Honour an explicitly placed slot, exactly as LiteGraph's own
+  // `calculateInputSlotPosFromSlot` does (`if (pos) return [nodeX + pos[0], nodeY + pos[1]]`).
+  //
+  // This is what keeps a widget-backed input glued to its widget: the platform stores the
+  // widget's row position on the slot, and ignoring it here laid every such socket out on
+  // the fixed (slotIndex + 0.7) * NODE_SLOT_HEIGHT grid instead. Because a widget row is
+  // 24px tall while that grid steps 20px, the two drifted further apart down the node.
+  if ((cxn as any).pos) {
+    const pos = (cxn as any).pos as [number, number];
+    out[0] = node.pos[0] + pos[0];
+    out[1] = node.pos[1] + pos[1];
+    return out;
+  }
   // Experimental; doesn't work without node.clip_area set (so it won't draw outside),
   // but litegraph.core inexplicably clips the title off which we want... so, no go.
   // if (cxn.hidden) {
@@ -411,11 +424,19 @@ export function getConnectionPosForLayout(
     cxn.color_on = (cxn as any)._color_on_org || undefined;
     cxn.color_off = (cxn as any)._color_off_org || undefined;
   }
+  // Count only the slots that are drawn on the fixed slot grid, mirroring the platform's own
+  // `isDefaultVerticalInput` (see `slotCalculations.ts`): a slot backed by a widget is painted
+  // inside its widget row instead, so it must not advance the grid. Leaving it in the count
+  // pushed every slot after a controller row down by one NODE_SLOT_HEIGHT, which is what made
+  // rows drift apart until the node was rebuilt.
+  const hasWidgetRows = !!node.widgets?.length;
   const displaySlot = collapseConnections
     ? 0
     : slotNumber -
       slotList.reduce<number>((count, ioput, index) => {
-        count += index < slotNumber && ioput.hidden ? 1 : 0;
+        if (index >= slotNumber) return count;
+        const isWidgetSlot = hasWidgetRows && !!(ioput as any).widget;
+        if (ioput.hidden || isWidgetSlot) return count + 1;
         return count;
       }, 0);
   // Set the direction first. This is how the connection line will be drawn.

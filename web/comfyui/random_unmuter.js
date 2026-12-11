@@ -94,9 +94,4 @@ app.registerExtension({
     registerCustomNodes() {
         RandomUnmuterNode.setUp();
     },
-    loadedGraphNode(node) {
-        if (node.type == RandomUnmuterNode.title) {
-            node._tempWidth = node.size[0];
-        }
-    },
 });

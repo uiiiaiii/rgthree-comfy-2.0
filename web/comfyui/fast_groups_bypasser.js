@@ -19,9 +19,4 @@ app.registerExtension({
     registerCustomNodes() {
         FastGroupsBypasser.setUp();
     },
-    loadedGraphNode(node) {
-        if (node.type == FastGroupsBypasser.title) {
-            node.tempSize = [...node.size];
-        }
-    },
 });

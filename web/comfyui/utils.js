@@ -159,7 +159,7 @@ export function setConnectionsLayout(node, newLayout) {
     node.properties = node.properties || {};
     node.properties["connections_layout"] = newLayout;
 }
-function isVueNodesMode() {
+export function isVueNodesMode() {
     var _a;
     return !!((_a = globalThis.LiteGraph) === null || _a === void 0 ? void 0 : _a.vueNodesMode);
 }
@@ -235,14 +235,14 @@ export function setConnectionsCollapse(node, collapseConnections = null) {
     node.properties["collapse_connections"] = collapseConnections;
 }
 export function getConnectionPosForLayout(node, isInput, slotNumber, out) {
-    var _a, _b;
-    var _c;
+    var _a, _b, _c;
+    var _d;
     out = out || new Float32Array(2);
     node.properties = node.properties || {};
     const layout = node.properties["connections_layout"] ||
         node.defaultConnectionsLayout || ["Left", "Right"];
     const collapseConnections = node.properties["collapse_connections"] || false;
-    const offset = (_c = node.constructor.layout_slot_offset) !== null && _c !== void 0 ? _c : LiteGraph.NODE_SLOT_HEIGHT * 0.5;
+    const offset = (_d = node.constructor.layout_slot_offset) !== null && _d !== void 0 ? _d : LiteGraph.NODE_SLOT_HEIGHT * 0.5;
     let side = isInput ? layout[0] : layout[1];
     const otherSide = isInput ? layout[1] : layout[0];
     let data = LAYOUT_LABEL_TO_DATA[side];
@@ -250,6 +250,12 @@ export function getConnectionPosForLayout(node, isInput, slotNumber, out) {
     const cxn = slotList[slotNumber];
     if (!cxn) {
         console.log("No connection found.. weird", isInput, slotNumber);
+        return out;
+    }
+    if (cxn.pos) {
+        const pos = cxn.pos;
+        out[0] = node.pos[0] + pos[0];
+        out[1] = node.pos[1] + pos[1];
         return out;
     }
     if (cxn.disabled) {
@@ -264,11 +270,16 @@ export function getConnectionPosForLayout(node, isInput, slotNumber, out) {
         cxn.color_on = cxn._color_on_org || undefined;
         cxn.color_off = cxn._color_off_org || undefined;
     }
+    const hasWidgetRows = !!((_a = node.widgets) === null || _a === void 0 ? void 0 : _a.length);
     const displaySlot = collapseConnections
         ? 0
         : slotNumber -
             slotList.reduce((count, ioput, index) => {
-                count += index < slotNumber && ioput.hidden ? 1 : 0;
+                if (index >= slotNumber)
+                    return count;
+                const isWidgetSlot = hasWidgetRows && !!ioput.widget;
+                if (ioput.hidden || isWidgetSlot)
+                    return count + 1;
                 return count;
             }, 0);
     cxn.dir = data[0];
@@ -285,7 +296,7 @@ export function getConnectionPosForLayout(node, isInput, slotNumber, out) {
         else {
             toggleConnectionLabel(cxn, !isInput || collapseConnections || !!node.hideSlotLabels);
             out[0] = node.pos[0] + offset;
-            if ((_a = node.constructor) === null || _a === void 0 ? void 0 : _a.type.includes("Reroute")) {
+            if ((_b = node.constructor) === null || _b === void 0 ? void 0 : _b.type.includes("Reroute")) {
                 out[1] = node.pos[1] + node.size[1] * 0.5;
             }
             else {
@@ -305,7 +316,7 @@ export function getConnectionPosForLayout(node, isInput, slotNumber, out) {
         else {
             toggleConnectionLabel(cxn, isInput || collapseConnections || !!node.hideSlotLabels);
             out[0] = node.pos[0] + node.size[0] + 1 - offset;
-            if ((_b = node.constructor) === null || _b === void 0 ? void 0 : _b.type.includes("Reroute")) {
+            if ((_c = node.constructor) === null || _c === void 0 ? void 0 : _c.type.includes("Reroute")) {
                 out[1] = node.pos[1] + node.size[1] * 0.5;
             }
             else {

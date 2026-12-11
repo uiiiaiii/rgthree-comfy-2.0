@@ -2,7 +2,9 @@ import { app } from "../../scripts/app.js";
 import { ComfyWidgets } from "../../scripts/widgets.js";
 import { SERVICE as KEY_EVENT_SERVICE } from "./services/key_events_services.js";
 import { LogLevel, rgthree } from "./rgthree.js";
-import { addHelpMenuItem } from "./utils.js";
+import { addHelpMenuItem, isVueNodesMode } from "./utils.js";
+import { getPropertySpecs } from "./node_properties.js";
+import { showPropertiesDialog } from "./properties_dialog.js";
 import { RgthreeHelpDialog } from "../../rgthree/common/dialog.js";
 import { importIndividualNodesInnerOnDragDrop, importIndividualNodesInnerOnDragOver, } from "./feature_import_individual_nodes.js";
 import { defineProperty, findPrototypePropertyDescriptor, moveArrayItem, } from "../../rgthree/common/shared_utils.js";
@@ -221,7 +223,30 @@ export class RgthreeBaseNode extends LGraphNode {
         if (help) {
             addHelpMenuItem(this, help, options);
         }
+        this.addPropertiesMenuItem(options);
         return [];
+    }
+    addPropertiesMenuItem(options) {
+        if (!isVueNodesMode()) {
+            return;
+        }
+        if (!getPropertySpecs(this).length) {
+            return;
+        }
+        const entry = {
+            content: "RG Properties",
+            isRgthree: true,
+            callback: () => {
+                showPropertiesDialog(this);
+            },
+        };
+        const index = options.findIndex((option) => option === null || option === void 0 ? void 0 : option.isRgthree);
+        if (index >= 0) {
+            options.splice(index, 0, entry);
+        }
+        else {
+            options.push(null, entry);
+        }
     }
 }
 RgthreeBaseNode.exposedActions = [];

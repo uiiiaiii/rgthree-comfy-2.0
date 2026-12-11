@@ -37,9 +37,4 @@ app.registerExtension({
     registerCustomNodes() {
         MuterNode.setUp();
     },
-    loadedGraphNode(node) {
-        if (node.type == MuterNode.title) {
-            node._tempWidth = node.size[0];
-        }
-    },
 });

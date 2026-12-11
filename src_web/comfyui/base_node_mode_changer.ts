@@ -2,7 +2,8 @@ import type {LGraphNode, IWidget} from "@comfyorg/frontend";
 import {app} from "scripts/app.js";
 
 import {BaseAnyInputConnectedNode} from "./base_any_input_connected_node.js";
-import {createNodeModeToggleRowWidget} from "./node_mode_toggle_row.js";
+import {createNodeModeToggleRowWidget, drawNavArrow, formatRowLabel, isOnNavArrow} from "./node_mode_toggle_row.js";
+import {syncNavArrows} from "./nav_support.js";
 import {
   PassThroughFollowing,
   SUBGRAPH_INPUT_ID,
@@ -21,6 +22,12 @@ const PROPERTY_SHOW_NAV = "showNav";
 const PROPERTY_SHOW_ALL_GRAPHS = "showAllGraphs";
 const PROPERTY_SORT = "sort";
 const PROPERTY_SORT_CUSTOM_ALPHA = "customSortAlphabet";
+const PROPERTY_TOGGLE_RESTRICTION = "toggleRestriction";
+
+/**
+ * Marks a widget as a settings editor so row cleanup leaves it alone.
+ * @see createPropertyWidget
+ */
 
 export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
   override readonly inputsPassThroughFollowing = PassThroughFollowing.ALL;
@@ -188,7 +195,6 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         console.error(e);
       }
     }
-    this.graph?.setDirtyCanvas?.(true, false);
   }
 
   /** Rejects linking this controller downstream when the target set is ambiguous. */
@@ -225,6 +231,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
 
   constructor(title?: string) {
     super(title);
+    this.installArrowOverlay();
     this.properties[PROPERTY_MATCH_COLORS] = "";
     this.properties[PROPERTY_MATCH_TITLE] = "";
     this.properties[PROPERTY_SHOW_NAV] = true;
@@ -341,7 +348,11 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     super.onAdded?.(graph);
     // Unlike the connection-only version, keep refreshing so automatic matching
     // also reacts to nodes added/removed while the controller stays unlinked.
-    this.scheduleStabilizeWidgets(100);
+    //
+    // No delay: rows are already built synchronously in `configure`, so this is only the catch-up
+    // pass for a node added to a live graph. The old 100 ms wait dates from when rows were custom
+    // DOM and needed the layout to settle first.
+    this.scheduleStabilizeWidgets(0);
   }
 
   private collectAutomaticNodes() {
@@ -390,6 +401,25 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
       ? info.widgets_values.filter((v: unknown) => typeof v === "boolean")
       : null;
     this.pendingToggleNamed = info?.widgets_values_named ?? null;
+
+    // Build the rows before the node is first painted, so it appears complete — the way a node
+    // with native widgets does — instead of gaining its rows a frame or two later.
+    //
+    // Rows depend on the nodes this controller matches, and those may be configured after it, so
+    // building here alone is not enough. `graph.configure` is synchronous, so a microtask queued
+    // now runs once the whole graph is loaded, yet still before the browser paints: that second
+    // pass is what actually closes the gap. The debounced stabilisation pass stays as a safety
+    // net for anything neither pass could resolve.
+    this.buildRowsNow();
+    queueMicrotask(() => this.buildRowsNow());
+  }
+
+  /** Creates the rows immediately, without waiting for the debounced stabilisation pass. */
+  private buildRowsNow(): void {
+    if (!this.graph) {
+      return;
+    }
+    this.handleLinkedNodesStabilization(getConnectedInputNodesAndFilterPassThroughs(this));
   }
 
   private filterAndSortNodes(linkedNodes: LGraphNode[]) {
@@ -458,34 +488,38 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
   override handleLinkedNodesStabilization(linkedNodes: LGraphNode[]) {
     let changed = false;
     const nodes = this.getTargetNodes(linkedNodes);
+
     let index = 0;
     for (const node of nodes) {
       const graphId = node.graph?.id ?? app.graph.id;
       const nodeKey = `${graphId}:${node.id}`;
       let widget = this.widgets.find((w) => (w as any).nodeKey === nodeKey) as IWidget | undefined;
-      const label = `Enable ${node.title}`;
+      // Same label the row factory uses, so the two never fight over the widget's name.
+      const label = formatRowLabel(node);
       const namedValue = this.pendingToggleNamed?.[label];
       const indexedValue = this.pendingToggleValues?.[index];
       const pending = typeof namedValue === "boolean" ? namedValue : indexedValue;
 
       if (!widget) {
-        (this as any)._tempWidth = this.size[0];
         widget = createNodeModeToggleRowWidget(node, this, nodeKey);
-        const api = (widget as any).element.rgthreeApi;
-        api.label = label;
-        api.toggled = typeof pending === "boolean" ? pending : node.mode === this.modeOn;
+        if (!widget) {
+          continue;
+        }
+        widget.value = typeof pending === "boolean" ? pending : node.mode === this.modeOn;
         changed = true;
       }
 
-      const api = (widget as any).element.rgthreeApi;
-      (widget as any).targetNode = node;
-      if (api.label !== label) {
-        api.label = label;
+      const row = widget as any;
+      row.targetNode = node;
+      if (row.name !== label) {
+        row.name = label;
         changed = true;
       }
+      // A linked switch is driven by its upstream value, so mirroring the node's mode into
+      // it would fight the link. Only local (unlinked) rows track the node.
       const shouldBeOn = node.mode === this.modeOn;
-      if (api.toggled !== shouldBeOn) {
-        api.toggled = shouldBeOn;
+      if (!row.isDrivenByLink?.() && row.value !== shouldBeOn) {
+        row.value = shouldBeOn;
         changed = true;
       }
       if (this.widgets[index] !== widget) {
@@ -493,7 +527,6 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         this.widgets.splice(index, 0, this.widgets.splice(oldIndex, 1)[0]!);
         changed = true;
       }
-      api.updateView();
       index++;
     }
 
@@ -501,26 +534,110 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
       this.removeWidget(index);
       changed = true;
     }
-    // Grow only. computeSize reports the space the rows need; a taller node the
-    // user dragged out is preserved by computeSize itself, so this call can never
-    // shrink it back to the default height on reload.
+
+    // Drop BOOLEAN input slots whose row is gone. This runs after the widgets are trimmed,
+    // so `inputSlot` no longer matches anything for a deleted row.
+    if (this.inputs) {
+      for (let i = this.inputs.length - 1; i >= 0; i--) {
+        const input = this.inputs[i] as any;
+        const isRowSlot = this.widgets.some((w) => (w as any).inputSlot === input);
+        if (!isRowSlot && input.type === "BOOLEAN") {
+          this.removeInput(i);
+          changed = true;
+        }
+      }
+    }
+    // Rows changing changes the *height* a node needs, so that is all this adjusts. Passing
+    // `computeSize`'s width through here would overwrite the width the user chose — and the
+    // platform already persists that width in the node's `size`, so it must be left alone.
     if (changed) {
-      (this as any)._tempWidth = this.size[0];
-      this.setSize(this.computeSize(undefined as any));
+      const needed = this.computeSize(undefined as any);
+      this.setSize([this.size[0], Math.max(this.size[1], needed[1])]);
     }
     this.pendingToggleValues = null;
     this.pendingToggleNamed = null;
+    // Re-apply the Nodes 2.0 arrows; the classic canvas draws its own.
+    syncNavArrows(this, !!this.properties?.[PROPERTY_SHOW_NAV]);
     return changed;
   }
 
   forceWidgetOff(widget: IWidget, skipOtherNodeCheck?: boolean) {
-    (widget as any).element?.rgthreeApi?.doModeChange(false, skipOtherNodeCheck);
+    (widget as any)?.doModeChange?.(false, skipOtherNodeCheck);
   }
   forceWidgetOn(widget: IWidget, skipOtherNodeCheck?: boolean) {
-    (widget as any).element?.rgthreeApi?.doModeChange(true, skipOtherNodeCheck);
+    (widget as any)?.doModeChange?.(true, skipOtherNodeCheck);
   }
   forceWidgetToggle(widget: IWidget, skipOtherNodeCheck?: boolean) {
-    const api = (widget as any).element?.rgthreeApi;
-    api?.doModeChange(!api.toggled, skipOtherNodeCheck);
+    (widget as any)?.doModeChange?.(!(widget as any).value, skipOtherNodeCheck);
   }
+
+  /**
+   * Intercepts clicks on an arrow before the row's own toggle handler sees them.
+   *
+   * Returning `true` for a hit stops the widget underneath from also toggling — the arrow and
+   * the switch share a row, and one click must do exactly one thing.
+   *
+   * Uses `onPointerDown` rather than `onMouseDown` because the latter's inherited signature
+   * does not match what the platform calls it with on this node type.
+   */
+  onPointerDown(pointer: any, node: any, canvas: any): boolean {
+    if (!this.properties?.[PROPERTY_SHOW_NAV]) {
+      return false;
+    }
+
+    const graphMouse = canvas?.graph_mouse;
+    if (!Array.isArray(graphMouse) || graphMouse.length < 2) {
+      return false;
+    }
+
+    const nodePos = node?.pos ?? [0, 0];
+    const pos: [number, number] = [
+      graphMouse[0] - nodePos[0],
+      graphMouse[1] - nodePos[1],
+    ];
+    const width = node?.size?.[0] ?? this.size[0];
+    const height = (globalThis as any).LiteGraph?.NODE_WIDGET_HEIGHT ?? 20;
+
+    for (const row of this.widgets ?? []) {
+      const widget = row as any;
+      if (!(widget.nodeKey ?? widget.fastGroupKey)) continue;
+      const top = typeof widget.last_y === "number" ? widget.last_y : null;
+      if (top == null) continue;
+      if (!isOnNavArrow(pos, width, top, height)) continue;
+      widget.jumpToTarget?.();
+      return true;
+    }
+    return false;
+  }
+  /**
+   * Draws the rows' arrows after the platform has drawn the widgets.
+   *
+   * The canvas paints a node's widgets *after* `onDrawForeground`, so drawing there would put
+   * the arrow under the pill. Wrapping `drawWidgets` is the only place that runs after the
+   * widgets are on screen. Nodes 2.0 paints rows as DOM and never reaches this, so the arrow
+   * there is an element instead (`nav_button.ts`).
+   */
+  private installArrowOverlay() {
+    const base = this.drawWidgets?.bind(this);
+    if (!base) {
+      return;
+    }
+    (this as any).drawWidgets = (ctx: CanvasRenderingContext2D, options: any) => {
+      base(ctx, options);
+      if (!this.properties?.[PROPERTY_SHOW_NAV] || (globalThis as any).LiteGraph?.vueNodesMode) {
+        return;
+      }
+      const width = this.size[0];
+      const height = (globalThis as any).LiteGraph?.NODE_WIDGET_HEIGHT ?? 20;
+      for (const row of this.widgets ?? []) {
+        const widget = row as any;
+        if (!(widget.nodeKey ?? widget.fastGroupKey)) continue;
+        const top = typeof widget.last_y === "number" ? widget.last_y : null;
+        if (top == null) continue;
+        drawNavArrow(ctx, widget, width, top, height);
+      }
+    };
+  }
+
+
 }
