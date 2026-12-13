@@ -5,7 +5,7 @@
     <br>
 </h1>
 <p align="center">
-    <a href="#️-重要与上游互斥不可共存">与上游互斥</a> &nbsp; | &nbsp; <a href="#-与上游的差异">与上游的差异</a> &nbsp; | &nbsp; <a href="#-安装">安装</a>  &nbsp; | &nbsp; <a href="#-维护说明">维护说明</a>
+    <a href="#️-重要与上游互斥不可共存">与上游互斥</a> &nbsp; | &nbsp; <a href="#-与上游的差异">与上游的差异</a> &nbsp; | &nbsp; <a href="#-安装">安装</a> &nbsp; | &nbsp; <a href="#️-版本说明">版本说明</a> &nbsp; | &nbsp; <a href="#-维护说明">维护说明</a>
 </p>
 <hr>
 
@@ -82,22 +82,21 @@ git clone https://github.com/uiiiaiii/rgthree-comfy-2.0.git rgthree-comfy
 | **切换限制** | 无此功能 | 与组节点语义对齐：`default` 不限、`max one` 仅允许一个开启、`always one` 至少保留一个开启 |
 | **匹配颜色** | 纯文本输入 | 改为**原生下拉多选**；存储值仍是字符串（逗号分隔），兼容旧工作流 |
 
-**典型用法变化**：上游需要「先连线再控制」；本分支可以「不连线，只填匹配条件」，节点会自动生成开关行。
+**典型用法变化**：上游需要「先连线再控制」；本分支可以「不连线，只填匹配条件」，节点会自动生成开关行，可接入下游，作为切换开关使用。
 
 ### 行为细节
 
 - 连线优先级高于属性匹配：连上线的节点总会显示
 - 匹配标题使用正则语法，留空表示不按标题筛选
 - 关闭「显示所有图表」时，只匹配当前图中层级的节点
+- 可当做前端多个节点的切换开关，comfy官方的切换只能支持2个节点互相切换，我们可以支持更多数量的节点相互切换并接入下游使用
+- 支持comfy子节点
 
 ---
 
 ## 二、禁用框 / 忽略多框（Fast Groups Muter / Bypasser）
 
-| 项目 | 上游行为 | 本分支行为 |
-|---|---|---|
-| **行删除** | 删除后可能残留旧行 | 修正索引处理，删除后不再残留 |
-| **节点高度** | 刷新后回落到默认高度 | `computeSize` **只增不减**，用户拉伸的高度在刷新/重启后保持 |
+- 保持上游行为，优化支持comfy子节点
 
 ---
 
@@ -158,12 +157,30 @@ git clone https://github.com/uiiiaiii/rgthree-comfy-2.0.git rgthree-comfy
 
 # 📦 安装
 
+在 ComfyUI Manager 的「Custom Nodes Manager」中搜索 **`rgthree-comfy-2.0`**，点击 Install，重启 ComfyUI。
+
+或手动克隆：
+
 ```
 cd ComfyUI/custom_nodes
 git clone https://github.com/uiiiaiii/rgthree-comfy-2.0.git
 ```
 
 启动 ComfyUI 即可。
+
+---
+
+# 🗓️ 版本说明
+
+## 2.0.3
+
+- **禁用节点 / 忽略节点（Fast Muter / Fast Bypasser）、禁用框 / 忽略多框（Fast Groups Muter / Fast Groups Bypasser）**：增加子图（Subgraph）支持，开关可接入子图输入并在子图节点上操作
+- **Nodes 2.0 模式**：节点右键菜单增加「RG 属性」入口，可直接设置节点属性
+- 修复若干已知问题
+
+## 2.0.2
+
+- **禁用节点 / 忽略节点（Fast Muter / Fast Bypasser）、禁用框 / 忽略多框（Fast Groups Muter / Fast Groups Bypasser）**：四个节点的 UI 调整，为后续功能做准备
 
 ---
 

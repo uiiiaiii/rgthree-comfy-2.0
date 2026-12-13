@@ -1,28 +1,21 @@
 import { app } from "../../scripts/app.js";
 import { BaseAnyInputConnectedNode } from "./base_any_input_connected_node.js";
-import { createNodeModeToggleRowWidget, drawNavArrow, formatRowLabel, isOnNavArrow } from "./node_mode_toggle_row.js";
+import { createNodeModeToggleRowWidget, formatRowLabel, hitTestRowArrow, installRowArrowOverlay, } from "./node_mode_toggle_row.js";
 import { syncNavArrows } from "./nav_support.js";
+import { PROPERTY_MATCH_COLORS, PROPERTY_MATCH_TITLE, PROPERTY_SHOW_ALL_GRAPHS, PROPERTY_SHOW_NAV, PROPERTY_SORT, PROPERTY_SORT_CUSTOM_ALPHA, PROPERTY_TOGGLE_RESTRICTION, filterByTitleAndColor, hookControllerProperties, normalizeColorList, sortByProperty, } from "./mode_changer_shared.js";
 import { PassThroughFollowing, SUBGRAPH_INPUT_ID, getConnectedInputNodesAndFilterPassThroughs, resolveSubgraphInputSource, } from "./utils.js";
 import { NodeTypesString } from "./constants.js";
+import { SubgraphPromotionBridge } from "./subgraph_promoted_controls.js";
 import { rgthree } from "./rgthree.js";
 import { watchGraphChanges } from "./utils_graph_change.js";
 import { wait } from "../../rgthree/common/shared_utils.js";
 import { showWarning } from "../../rgthree/common/toast.js";
-const PROPERTY_MATCH_COLORS = "matchColors";
-const PROPERTY_MATCH_TITLE = "matchTitle";
-const PROPERTY_SHOW_NAV = "showNav";
-const PROPERTY_SHOW_ALL_GRAPHS = "showAllGraphs";
-const PROPERTY_SORT = "sort";
-const PROPERTY_SORT_CUSTOM_ALPHA = "customSortAlphabet";
-const PROPERTY_TOGGLE_RESTRICTION = "toggleRestriction";
 export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     getEnabledTargets() {
-        var _a;
         const enabled = [];
         for (const widget of this.widgets || []) {
-            const api = (_a = widget.element) === null || _a === void 0 ? void 0 : _a.rgthreeApi;
             const target = widget.targetNode;
-            if ((api === null || api === void 0 ? void 0 : api.toggled) && target)
+            if (widget.value === true && target)
                 enabled.push(target);
         }
         return enabled;
@@ -166,6 +159,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         this.modeOff = -1;
         this.pendingToggleValues = null;
         this.pendingToggleNamed = null;
+        this.subgraphBridge = new SubgraphPromotionBridge(this, (widget) => !!(widget === null || widget === void 0 ? void 0 : widget.nodeKey));
         this.installArrowOverlay();
         this.properties[PROPERTY_MATCH_COLORS] = "";
         this.properties[PROPERTY_MATCH_TITLE] = "";
@@ -184,12 +178,15 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         this.addOutput("OPT_CONNECTION", "*");
         this.hookPromptEvents();
         this.hookPropertyChanges();
-        this.hookGraphChanges();
         return super.onConstructed();
     }
-    hookGraphChanges() {
+    hookGraphChanges(graph) {
         var _a;
-        const graph = (_a = this.graph) !== null && _a !== void 0 ? _a : app.graph;
+        if (graph === void 0) { graph = (_a = this.graph) !== null && _a !== void 0 ? _a : app.graph; }
+        const previousOff = this.__rgthreeGraphOff;
+        if (previousOff)
+            previousOff();
+        this.__rgthreeGraphOff = null;
         if (!graph)
             return;
         this.__rgthreeGraphOff = watchGraphChanges(graph, () => {
@@ -202,26 +199,49 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         });
     }
     hookPropertyChanges() {
-        const watched = new Set([
+        hookControllerProperties(this, new Set([
             PROPERTY_MATCH_COLORS,
             PROPERTY_MATCH_TITLE,
             PROPERTY_SHOW_NAV,
             PROPERTY_SHOW_ALL_GRAPHS,
             PROPERTY_SORT,
             PROPERTY_SORT_CUSTOM_ALPHA,
-            "toggleRestriction",
-        ]);
-        const original = this.setProperty;
-        if (typeof original !== "function" || this.__rgthreePropsHooked)
-            return;
-        this.__rgthreePropsHooked = true;
-        this.setProperty = (name, value) => {
-            const result = original.call(this, name, value);
-            if (watched.has(name)) {
-                this.scheduleStabilizeWidgets(0);
+            PROPERTY_TOGGLE_RESTRICTION,
+        ]), (name) => {
+            if (name === PROPERTY_TOGGLE_RESTRICTION) {
+                this.enforceToggleRestriction();
             }
-            return result;
-        };
+            this.scheduleStabilizeWidgets(0);
+        });
+    }
+    enforceToggleRestriction() {
+        var _a;
+        var _b, _c, _d;
+        const restriction = String((_b = (_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_TOGGLE_RESTRICTION]) !== null && _b !== void 0 ? _b : "default");
+        if (!restriction.includes(" one")) {
+            return;
+        }
+        const rows = ((_c = this.widgets) !== null && _c !== void 0 ? _c : []).filter((widget) => (widget === null || widget === void 0 ? void 0 : widget.nodeKey) && widget.targetNode && typeof widget.doModeChange === "function");
+        if (!rows.length) {
+            return;
+        }
+        const retained = (_d = rows.find((widget) => !!widget.value)) !== null && _d !== void 0 ? _d : (restriction === "always one" ? rows[0] : null);
+        let changed = false;
+        for (const widget of rows) {
+            const shouldBeOn = widget === retained;
+            const targetIsOn = widget.targetNode.mode === this.modeOn;
+            if (!!widget.value === shouldBeOn && targetIsOn === shouldBeOn) {
+                continue;
+            }
+            widget.doModeChange(shouldBeOn, true);
+            changed = true;
+        }
+        if (changed) {
+            this.setDirtyCanvas(true, true);
+        }
+    }
+    syncPromotedWidgetsFromSource(sourceWidget) {
+        this.subgraphBridge.syncFromRow(sourceWidget);
     }
     hookPromptEvents() {
         const begin = () => this.beginPromptRedirect();
@@ -233,6 +253,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     }
     onRemoved() {
         var _a;
+        this.subgraphBridge.dispose();
         const begin = this.__rgthreeOnGraphToPrompt;
         const end = this.__rgthreeOnGraphToPromptEnd;
         if (begin)
@@ -274,6 +295,8 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     onAdded(graph) {
         var _a;
         (_a = super.onAdded) === null || _a === void 0 ? void 0 : _a.call(this, graph);
+        this.hookGraphChanges(graph);
+        this.subgraphBridge.hook(graph);
         this.scheduleStabilizeWidgets(0);
     }
     collectAutomaticNodes() {
@@ -334,75 +357,9 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         var _a, _b, _c, _d;
         var _e, _f, _g, _h;
         let nodes = [...linkedNodes];
-        const matchTitle = String((_e = (_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_MATCH_TITLE]) !== null && _e !== void 0 ? _e : "").trim();
-        if (matchTitle) {
-            try {
-                const regex = new RegExp(matchTitle, "i");
-                nodes = nodes.filter((node) => regex.test(node.title));
-            }
-            catch (e) {
-                console.error(e);
-            }
-        }
-        const filterColors = String((_f = (_b = this.properties) === null || _b === void 0 ? void 0 : _b[PROPERTY_MATCH_COLORS]) !== null && _f !== void 0 ? _f : "")
-            .split(",")
-            .map((c) => c.trim().toLocaleLowerCase())
-            .filter(Boolean)
-            .map((color) => {
-            var _a;
-            const palette = (_a = globalThis.LGraphCanvas) === null || _a === void 0 ? void 0 : _a.node_colors;
-            if (palette === null || palette === void 0 ? void 0 : palette[color])
-                color = palette[color].color;
-            color = color.replace("#", "").toLocaleLowerCase();
-            if (color.length === 3)
-                color = color.replace(/(.)(.)(.)/g, "$1$1$2$2$3$3");
-            return `#${color}`;
-        });
-        if (filterColors.length) {
-            nodes = nodes.filter((node) => {
-                var _a;
-                let color = (_a = node.color) === null || _a === void 0 ? void 0 : _a.replace("#", "").trim().toLocaleLowerCase();
-                if (!color)
-                    return false;
-                if (color.length === 3)
-                    color = color.replace(/(.)(.)(.)/g, "$1$1$2$2$3$3");
-                return filterColors.includes(`#${color}`);
-            });
-        }
-        const sort = String((_g = (_c = this.properties) === null || _c === void 0 ? void 0 : _c[PROPERTY_SORT]) !== null && _g !== void 0 ? _g : "position");
-        if (sort === "alphanumeric") {
-            nodes.sort((a, b) => a.title.localeCompare(b.title));
-        }
-        else if (sort === "position") {
-            nodes.sort((a, b) => {
-                const aY = Math.floor(a.pos[1] / 30);
-                const bY = Math.floor(b.pos[1] / 30);
-                return aY === bY ? Math.floor(a.pos[0] / 30) - Math.floor(b.pos[0] / 30) : aY - bY;
-            });
-        }
-        else if (sort === "custom alphabet") {
-            const customAlphaStr = String((_h = (_d = this.properties) === null || _d === void 0 ? void 0 : _d[PROPERTY_SORT_CUSTOM_ALPHA]) !== null && _h !== void 0 ? _h : "")
-                .replace(/\n/g, "")
-                .toLocaleLowerCase()
-                .trim();
-            const alphabet = customAlphaStr.includes(",")
-                ? customAlphaStr.split(",").map((s) => s.trim()).filter(Boolean)
-                : [...customAlphaStr];
-            if (alphabet.length) {
-                nodes.sort((a, b) => {
-                    const aIndex = alphabet.findIndex((alpha) => a.title.toLocaleLowerCase().startsWith(alpha));
-                    const bIndex = alphabet.findIndex((alpha) => b.title.toLocaleLowerCase().startsWith(alpha));
-                    if (aIndex < 0 && bIndex < 0)
-                        return a.title.localeCompare(b.title);
-                    if (aIndex < 0)
-                        return 1;
-                    if (bIndex < 0)
-                        return -1;
-                    return aIndex === bIndex ? a.title.localeCompare(b.title) : aIndex - bIndex;
-                });
-            }
-        }
-        return nodes;
+        const filterColors = normalizeColorList(String((_e = (_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_MATCH_COLORS]) !== null && _e !== void 0 ? _e : ""), (color) => { var _a, _b, _c; return (_c = (_b = (_a = globalThis.LGraphCanvas) === null || _a === void 0 ? void 0 : _a.node_colors) === null || _b === void 0 ? void 0 : _b[color]) === null || _c === void 0 ? void 0 : _c.color; });
+        nodes = filterByTitleAndColor(nodes, String((_f = (_b = this.properties) === null || _b === void 0 ? void 0 : _b[PROPERTY_MATCH_TITLE]) !== null && _f !== void 0 ? _f : "").trim(), filterColors, (node) => node.title, (node) => node.color);
+        return sortByProperty(nodes, String((_g = (_c = this.properties) === null || _c === void 0 ? void 0 : _c[PROPERTY_SORT]) !== null && _g !== void 0 ? _g : "position"), String((_h = (_d = this.properties) === null || _d === void 0 ? void 0 : _d[PROPERTY_SORT_CUSTOM_ALPHA]) !== null && _h !== void 0 ? _h : ""), (node) => node.title, (node) => node.pos);
     }
     handleLinkedNodesStabilization(linkedNodes) {
         var _a, _b, _c, _d, _e;
@@ -464,6 +421,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         }
         this.pendingToggleValues = null;
         this.pendingToggleNamed = null;
+        this.subgraphBridge.bindRows();
         syncNavArrows(this, !!((_e = this.properties) === null || _e === void 0 ? void 0 : _e[PROPERTY_SHOW_NAV]));
         return changed;
     }
@@ -480,61 +438,10 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         (_a = widget === null || widget === void 0 ? void 0 : widget.doModeChange) === null || _a === void 0 ? void 0 : _a.call(widget, !widget.value, skipOtherNodeCheck);
     }
     onPointerDown(pointer, node, canvas) {
-        var _a, _b, _c, _d;
-        var _e, _f, _g, _h, _j;
-        if (!((_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV])) {
-            return false;
-        }
-        const graphMouse = canvas === null || canvas === void 0 ? void 0 : canvas.graph_mouse;
-        if (!Array.isArray(graphMouse) || graphMouse.length < 2) {
-            return false;
-        }
-        const nodePos = (_e = node === null || node === void 0 ? void 0 : node.pos) !== null && _e !== void 0 ? _e : [0, 0];
-        const pos = [
-            graphMouse[0] - nodePos[0],
-            graphMouse[1] - nodePos[1],
-        ];
-        const width = (_f = (_b = node === null || node === void 0 ? void 0 : node.size) === null || _b === void 0 ? void 0 : _b[0]) !== null && _f !== void 0 ? _f : this.size[0];
-        const height = (_g = (_c = globalThis.LiteGraph) === null || _c === void 0 ? void 0 : _c.NODE_WIDGET_HEIGHT) !== null && _g !== void 0 ? _g : 20;
-        for (const row of (_h = this.widgets) !== null && _h !== void 0 ? _h : []) {
-            const widget = row;
-            if (!((_j = widget.nodeKey) !== null && _j !== void 0 ? _j : widget.fastGroupKey))
-                continue;
-            const top = typeof widget.last_y === "number" ? widget.last_y : null;
-            if (top == null)
-                continue;
-            if (!isOnNavArrow(pos, width, top, height))
-                continue;
-            (_d = widget.jumpToTarget) === null || _d === void 0 ? void 0 : _d.call(widget);
-            return true;
-        }
-        return false;
+        return hitTestRowArrow(this, node, canvas, (row) => { var _a; return !!((_a = row === null || row === void 0 ? void 0 : row.nodeKey) !== null && _a !== void 0 ? _a : row === null || row === void 0 ? void 0 : row.fastGroupKey); }, () => { var _a; return !!((_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV]); });
     }
     installArrowOverlay() {
-        var _a;
-        const base = (_a = this.drawWidgets) === null || _a === void 0 ? void 0 : _a.bind(this);
-        if (!base) {
-            return;
-        }
-        this.drawWidgets = (ctx, options) => {
-            var _a, _b, _c;
-            var _d, _e, _f;
-            base(ctx, options);
-            if (!((_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV]) || ((_b = globalThis.LiteGraph) === null || _b === void 0 ? void 0 : _b.vueNodesMode)) {
-                return;
-            }
-            const width = this.size[0];
-            const height = (_d = (_c = globalThis.LiteGraph) === null || _c === void 0 ? void 0 : _c.NODE_WIDGET_HEIGHT) !== null && _d !== void 0 ? _d : 20;
-            for (const row of (_e = this.widgets) !== null && _e !== void 0 ? _e : []) {
-                const widget = row;
-                if (!((_f = widget.nodeKey) !== null && _f !== void 0 ? _f : widget.fastGroupKey))
-                    continue;
-                const top = typeof widget.last_y === "number" ? widget.last_y : null;
-                if (top == null)
-                    continue;
-                drawNavArrow(ctx, widget, width, top, height);
-            }
-        };
+        installRowArrowOverlay(this, (row) => { var _a; return !!((_a = row === null || row === void 0 ? void 0 : row.nodeKey) !== null && _a !== void 0 ? _a : row === null || row === void 0 ? void 0 : row.fastGroupKey); }, () => { var _a; return !!((_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV]); });
     }
 }
 BaseNodeModeChanger.collapsible = false;

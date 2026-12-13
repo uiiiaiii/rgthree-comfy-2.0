@@ -2,9 +2,9 @@
 .rgthree-dialog {
   outline: 0;
   border: 0;
-  border-radius: 6px;
-  background: #414141;
-  color: #fff;
+  border-radius: 8px;
+  background: var(--comfy-menu-bg, #2b2b2b);
+  color: var(--input-text, #ddd);
   box-shadow: inset 1px 1px 0px rgba(255, 255, 255, 0.05), inset -1px -1px 0px rgba(0, 0, 0, 0.5), 2px 2px 20px rgb(0, 0, 0);
   max-width: 800px;
   box-sizing: border-box;
@@ -12,6 +12,7 @@
   font-size: 1rem;
   padding: 0;
   max-height: calc(100% - 32px);
+  margin: auto;
 }
 .rgthree-dialog *, .rgthree-dialog *::before, .rgthree-dialog *::after {
   box-sizing: inherit;
@@ -121,4 +122,54 @@
 
 body.rgthree-dialog-open > *:not(.rgthree-dialog):not(.rgthree-top-messages-container) {
   filter: blur(5px);
+}
+
+/* The panel's `colors` control prints its own label, and the panel row prints one too, so
+   the name shows twice. The row's label is the one worth keeping: it stays editable when
+   the row is renamed, and it lines up with every other row. */
+[data-testid=colors] > span.shrink-0.truncate {
+  display: none;
+}
+
+/* Settings editor opened from the node's context menu. */
+.rgthree-properties-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 440px;
+}
+.rgthree-properties-form .rgthree-property-row {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  cursor: default;
+}
+.rgthree-properties-form .rgthree-property-label {
+  text-align: right;
+  opacity: 0.85;
+}
+.rgthree-properties-form .rgthree-property-hint {
+  grid-column: 2;
+  font-size: 0.85em;
+  opacity: 0.6;
+  margin-top: -4px;
+}
+.rgthree-properties-form .rgthree-property-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  border: 1px solid var(--border-color, #4e4e4e);
+  border-radius: 6px;
+  background: var(--comfy-input-bg, #222);
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+.rgthree-properties-form .rgthree-property-input:focus {
+  border-color: var(--comfy-input-text-active, #5b8dd9);
+}
+.rgthree-properties-form input[type=checkbox].rgthree-property-input {
+  width: auto;
+  justify-self: start;
 }

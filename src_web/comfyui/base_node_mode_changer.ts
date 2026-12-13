@@ -2,8 +2,26 @@ import type {LGraphNode, IWidget} from "@comfyorg/frontend";
 import {app} from "scripts/app.js";
 
 import {BaseAnyInputConnectedNode} from "./base_any_input_connected_node.js";
-import {createNodeModeToggleRowWidget, drawNavArrow, formatRowLabel, isOnNavArrow} from "./node_mode_toggle_row.js";
+import {
+  createNodeModeToggleRowWidget,
+  formatRowLabel,
+  hitTestRowArrow,
+  installRowArrowOverlay,
+} from "./node_mode_toggle_row.js";
 import {syncNavArrows} from "./nav_support.js";
+import {
+  PROPERTY_MATCH_COLORS,
+  PROPERTY_MATCH_TITLE,
+  PROPERTY_SHOW_ALL_GRAPHS,
+  PROPERTY_SHOW_NAV,
+  PROPERTY_SORT,
+  PROPERTY_SORT_CUSTOM_ALPHA,
+  PROPERTY_TOGGLE_RESTRICTION,
+  filterByTitleAndColor,
+  hookControllerProperties,
+  normalizeColorList,
+  sortByProperty,
+} from "./mode_changer_shared.js";
 import {
   PassThroughFollowing,
   SUBGRAPH_INPUT_ID,
@@ -11,18 +29,11 @@ import {
   resolveSubgraphInputSource,
 } from "./utils.js";
 import {NodeTypesString} from "./constants.js";
+import {SubgraphPromotionBridge} from "./subgraph_promoted_controls.js";
 import {rgthree} from "./rgthree.js";
 import {watchGraphChanges} from "./utils_graph_change.js";
 import {wait} from "rgthree/common/shared_utils.js";
 import {showWarning} from "rgthree/common/toast.js";
-
-const PROPERTY_MATCH_COLORS = "matchColors";
-const PROPERTY_MATCH_TITLE = "matchTitle";
-const PROPERTY_SHOW_NAV = "showNav";
-const PROPERTY_SHOW_ALL_GRAPHS = "showAllGraphs";
-const PROPERTY_SORT = "sort";
-const PROPERTY_SORT_CUSTOM_ALPHA = "customSortAlphabet";
-const PROPERTY_TOGGLE_RESTRICTION = "toggleRestriction";
 
 /**
  * Marks a widget as a settings editor so row cleanup leaves it alone.
@@ -48,9 +59,8 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
   getEnabledTargets(): LGraphNode[] {
     const enabled: LGraphNode[] = [];
     for (const widget of this.widgets || []) {
-      const api = (widget as any).element?.rgthreeApi;
       const target = (widget as any).targetNode as LGraphNode | undefined;
-      if (api?.toggled && target) enabled.push(target);
+      if ((widget as any).value === true && target) enabled.push(target);
     }
     return enabled;
   }
@@ -228,6 +238,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
 
   private pendingToggleValues: boolean[] | null = null;
   private pendingToggleNamed: Record<string, boolean> | null = null;
+  private readonly subgraphBridge = new SubgraphPromotionBridge(this, (widget) => !!widget?.nodeKey);
 
   constructor(title?: string) {
     super(title);
@@ -250,7 +261,6 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     this.addOutput("OPT_CONNECTION", "*");
     this.hookPromptEvents();
     this.hookPropertyChanges();
-    this.hookGraphChanges();
     return super.onConstructed();
   }
 
@@ -259,8 +269,10 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
    * links, moves and edits, so a newly added node that matches this controller's
    * filter appears without polling. Debounced to coalesce bursts.
    */
-  private hookGraphChanges() {
-    const graph = this.graph ?? app.graph;
+  private hookGraphChanges(graph: any = this.graph ?? app.graph) {
+    const previousOff = (this as any).__rgthreeGraphOff;
+    if (previousOff) previousOff();
+    (this as any).__rgthreeGraphOff = null;
     if (!graph) return;
     (this as any).__rgthreeGraphOff = watchGraphChanges(graph, () => {
       if ((this as any).__rgthreeGraphTimer) return;
@@ -276,25 +288,68 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
    * through `setProperty`, so that is where the notification comes from; a plain
    * `properties.x = y` assignment fires nothing in this LiteGraph build.
    */
-  private hookPropertyChanges() {    const watched = new Set([
-      PROPERTY_MATCH_COLORS,
-      PROPERTY_MATCH_TITLE,
-      PROPERTY_SHOW_NAV,
-      PROPERTY_SHOW_ALL_GRAPHS,
-      PROPERTY_SORT,
-      PROPERTY_SORT_CUSTOM_ALPHA,
-      "toggleRestriction",
-    ]);
-    const original = (this as any).setProperty;
-    if (typeof original !== "function" || (this as any).__rgthreePropsHooked) return;
-    (this as any).__rgthreePropsHooked = true;
-    (this as any).setProperty = (name: string, value: unknown) => {
-      const result = original.call(this, name, value);
-      if (watched.has(name)) {
+  private hookPropertyChanges() {
+    hookControllerProperties(
+      this,
+      new Set([
+        PROPERTY_MATCH_COLORS,
+        PROPERTY_MATCH_TITLE,
+        PROPERTY_SHOW_NAV,
+        PROPERTY_SHOW_ALL_GRAPHS,
+        PROPERTY_SORT,
+        PROPERTY_SORT_CUSTOM_ALPHA,
+        PROPERTY_TOGGLE_RESTRICTION,
+      ]),
+      (name) => {
+        if (name === PROPERTY_TOGGLE_RESTRICTION) {
+          this.enforceToggleRestriction();
+        }
         this.scheduleStabilizeWidgets(0);
+      },
+    );
+  }
+
+  /** Applies a newly selected one-of-N restriction immediately instead of waiting for a click. */
+  private enforceToggleRestriction(): void {
+    const restriction = String(this.properties?.[PROPERTY_TOGGLE_RESTRICTION] ?? "default");
+    if (!restriction.includes(" one")) {
+      return;
+    }
+
+    const rows: any[] = (this.widgets ?? []).filter(
+      (widget: any) =>
+        widget?.nodeKey && widget.targetNode && typeof widget.doModeChange === "function",
+    );
+    if (!rows.length) {
+      return;
+    }
+
+    // "max one" permits zero enabled rows. "always one" additionally selects the first row when
+    // every row is off. In either mode, the first currently enabled row is the one retained.
+    const retained =
+      rows.find((widget: any) => !!widget.value) ?? (restriction === "always one" ? rows[0] : null);
+    let changed = false;
+    for (const widget of rows) {
+      const shouldBeOn = widget === retained;
+      const targetIsOn = widget.targetNode.mode === this.modeOn;
+      if (!!widget.value === shouldBeOn && targetIsOn === shouldBeOn) {
+        continue;
       }
-      return result;
-    };
+      widget.doModeChange(shouldBeOn, true);
+      changed = true;
+    }
+    if (changed) {
+      this.setDirtyCanvas(true, true);
+    }
+  }
+
+  /**
+   * Mirrors a source row's value into every promoted host without invoking a callback. The host
+   * callback is deliberately bypassed: this direction must update only the store, never re-apply
+   * the mode change that produced the source value.
+   */
+  syncPromotedWidgetsFromSource(sourceWidget: any): void {
+    this.subgraphBridge.syncFromRow(sourceWidget);
   }
 
   /** Redirect outgoing links only while a prompt is being built. */
@@ -308,6 +363,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
   }
 
   override onRemoved(): void {
+    this.subgraphBridge.dispose();
     const begin = (this as any).__rgthreeOnGraphToPrompt;
     const end = (this as any).__rgthreeOnGraphToPromptEnd;
     if (begin) rgthree.removeEventListener("graph-to-prompt", begin);
@@ -346,6 +402,8 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
 
   override onAdded(graph: any): void {
     super.onAdded?.(graph);
+    this.hookGraphChanges(graph);
+    this.subgraphBridge.hook(graph);
     // Unlike the connection-only version, keep refreshing so automatic matching
     // also reacts to nodes added/removed while the controller stays unlinked.
     //
@@ -424,65 +482,24 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
 
   private filterAndSortNodes(linkedNodes: LGraphNode[]) {
     let nodes = [...linkedNodes];
-    const matchTitle = String(this.properties?.[PROPERTY_MATCH_TITLE] ?? "").trim();
-    if (matchTitle) {
-      try {
-        const regex = new RegExp(matchTitle, "i");
-        nodes = nodes.filter((node) => regex.test(node.title));
-      } catch (e) {
-        console.error(e);
-      }
-    }
-
-    const filterColors = String(this.properties?.[PROPERTY_MATCH_COLORS] ?? "")
-      .split(",")
-      .map((c) => c.trim().toLocaleLowerCase())
-      .filter(Boolean)
-      .map((color) => {
-        const palette = (globalThis as any).LGraphCanvas?.node_colors;
-        if (palette?.[color]) color = palette[color].color;
-        color = color.replace("#", "").toLocaleLowerCase();
-        if (color.length === 3) color = color.replace(/(.)(.)(.)/g, "$1$1$2$2$3$3");
-        return `#${color}`;
-      });
-    if (filterColors.length) {
-      nodes = nodes.filter((node) => {
-        let color = node.color?.replace("#", "").trim().toLocaleLowerCase();
-        if (!color) return false;
-        if (color.length === 3) color = color.replace(/(.)(.)(.)/g, "$1$1$2$2$3$3");
-        return filterColors.includes(`#${color}`);
-      });
-    }
-
-    const sort = String(this.properties?.[PROPERTY_SORT] ?? "position");
-    if (sort === "alphanumeric") {
-      nodes.sort((a, b) => a.title.localeCompare(b.title));
-    } else if (sort === "position") {
-      nodes.sort((a, b) => {
-        const aY = Math.floor(a.pos[1] / 30);
-        const bY = Math.floor(b.pos[1] / 30);
-        return aY === bY ? Math.floor(a.pos[0] / 30) - Math.floor(b.pos[0] / 30) : aY - bY;
-      });
-    } else if (sort === "custom alphabet") {
-      const customAlphaStr = String(this.properties?.[PROPERTY_SORT_CUSTOM_ALPHA] ?? "")
-        .replace(/\n/g, "")
-        .toLocaleLowerCase()
-        .trim();
-      const alphabet = customAlphaStr.includes(",")
-        ? customAlphaStr.split(",").map((s) => s.trim()).filter(Boolean)
-        : [...customAlphaStr];
-      if (alphabet.length) {
-        nodes.sort((a, b) => {
-          const aIndex = alphabet.findIndex((alpha) => a.title.toLocaleLowerCase().startsWith(alpha));
-          const bIndex = alphabet.findIndex((alpha) => b.title.toLocaleLowerCase().startsWith(alpha));
-          if (aIndex < 0 && bIndex < 0) return a.title.localeCompare(b.title);
-          if (aIndex < 0) return 1;
-          if (bIndex < 0) return -1;
-          return aIndex === bIndex ? a.title.localeCompare(b.title) : aIndex - bIndex;
-        });
-      }
-    }
-    return nodes;
+    const filterColors = normalizeColorList(
+      String(this.properties?.[PROPERTY_MATCH_COLORS] ?? ""),
+      (color) => (globalThis as any).LGraphCanvas?.node_colors?.[color]?.color,
+    );
+    nodes = filterByTitleAndColor(
+      nodes,
+      String(this.properties?.[PROPERTY_MATCH_TITLE] ?? "").trim(),
+      filterColors,
+      (node) => node.title,
+      (node) => node.color,
+    );
+    return sortByProperty(
+      nodes,
+      String(this.properties?.[PROPERTY_SORT] ?? "position"),
+      String(this.properties?.[PROPERTY_SORT_CUSTOM_ALPHA] ?? ""),
+      (node) => node.title,
+      (node) => node.pos as [number, number],
+    );
   }
 
   override handleLinkedNodesStabilization(linkedNodes: LGraphNode[]) {
@@ -556,6 +573,9 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     }
     this.pendingToggleValues = null;
     this.pendingToggleNamed = null;
+    // Rows may have been created (or rebuilt) after a promotion event fired; bind them now so
+    // loaded workflows reach their hosts without waiting for another interaction.
+    this.subgraphBridge.bindRows();
     // Re-apply the Nodes 2.0 arrows; the classic canvas draws its own.
     syncNavArrows(this, !!this.properties?.[PROPERTY_SHOW_NAV]);
     return changed;
@@ -581,33 +601,13 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
    * does not match what the platform calls it with on this node type.
    */
   onPointerDown(pointer: any, node: any, canvas: any): boolean {
-    if (!this.properties?.[PROPERTY_SHOW_NAV]) {
-      return false;
-    }
-
-    const graphMouse = canvas?.graph_mouse;
-    if (!Array.isArray(graphMouse) || graphMouse.length < 2) {
-      return false;
-    }
-
-    const nodePos = node?.pos ?? [0, 0];
-    const pos: [number, number] = [
-      graphMouse[0] - nodePos[0],
-      graphMouse[1] - nodePos[1],
-    ];
-    const width = node?.size?.[0] ?? this.size[0];
-    const height = (globalThis as any).LiteGraph?.NODE_WIDGET_HEIGHT ?? 20;
-
-    for (const row of this.widgets ?? []) {
-      const widget = row as any;
-      if (!(widget.nodeKey ?? widget.fastGroupKey)) continue;
-      const top = typeof widget.last_y === "number" ? widget.last_y : null;
-      if (top == null) continue;
-      if (!isOnNavArrow(pos, width, top, height)) continue;
-      widget.jumpToTarget?.();
-      return true;
-    }
-    return false;
+    return hitTestRowArrow(
+      this,
+      node,
+      canvas,
+      (row) => !!(row?.nodeKey ?? row?.fastGroupKey),
+      () => !!this.properties?.[PROPERTY_SHOW_NAV],
+    );
   }
   /**
    * Draws the rows' arrows after the platform has drawn the widgets.
@@ -618,25 +618,11 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
    * there is an element instead (`nav_button.ts`).
    */
   private installArrowOverlay() {
-    const base = this.drawWidgets?.bind(this);
-    if (!base) {
-      return;
-    }
-    (this as any).drawWidgets = (ctx: CanvasRenderingContext2D, options: any) => {
-      base(ctx, options);
-      if (!this.properties?.[PROPERTY_SHOW_NAV] || (globalThis as any).LiteGraph?.vueNodesMode) {
-        return;
-      }
-      const width = this.size[0];
-      const height = (globalThis as any).LiteGraph?.NODE_WIDGET_HEIGHT ?? 20;
-      for (const row of this.widgets ?? []) {
-        const widget = row as any;
-        if (!(widget.nodeKey ?? widget.fastGroupKey)) continue;
-        const top = typeof widget.last_y === "number" ? widget.last_y : null;
-        if (top == null) continue;
-        drawNavArrow(ctx, widget, width, top, height);
-      }
-    };
+    installRowArrowOverlay(
+      this,
+      (row) => !!(row?.nodeKey ?? row?.fastGroupKey),
+      () => !!this.properties?.[PROPERTY_SHOW_NAV],
+    );
   }
 
 

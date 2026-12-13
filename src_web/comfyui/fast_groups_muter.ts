@@ -12,19 +12,26 @@ import {RgthreeBaseVirtualNode} from "./base_node.js";
 import {rgthree} from "./rgthree.js";
 import {NodeTypesString} from "./constants.js";
 import {SERVICE as FAST_GROUPS_SERVICE} from "./services/fast_groups_service.js";
-import { changeModeOfNodes, getGroupNodes } from "./utils.js";
+import { changeModeOfNodes, getGroupNodes, isDrivenByExternalLink } from "./utils.js";
 import {syncNavArrows} from "./nav_support.js";
-import {drawNavArrow, isOnNavArrow} from "./node_mode_toggle_row.js";
+import {hitTestRowArrow, installRowArrowOverlay, isOnNavArrow} from "./node_mode_toggle_row.js";
 import {scheduleNavButton} from "./nav_button.js";
 import {watchNodeMode} from "./mode_watch.js";
-const PROPERTY_SORT = "sort";
-const PROPERTY_SORT_CUSTOM_ALPHA = "customSortAlphabet";
-const PROPERTY_MATCH_COLORS = "matchColors";
-const PROPERTY_MATCH_TITLE = "matchTitle";
-const PROPERTY_SHOW_NAV = "showNav";
-const PROPERTY_SHOW_ALL_GRAPHS = "showAllGraphs";
-const PROPERTY_RESTRICTION = "toggleRestriction";
-
+import {SubgraphPromotionBridge} from "./subgraph_promoted_controls.js";
+import {
+  PROPERTY_MATCH_COLORS,
+  PROPERTY_MATCH_TITLE,
+  PROPERTY_SHOW_ALL_GRAPHS,
+  PROPERTY_SHOW_NAV,
+  PROPERTY_SORT,
+  PROPERTY_SORT_CUSTOM_ALPHA,
+  PROPERTY_TOGGLE_RESTRICTION as PROPERTY_RESTRICTION,
+  applyToggleRestriction,
+  filterByTitleAndColor,
+  hookControllerProperties,
+  normalizeColorList,
+  sortByProperty,
+} from "./mode_changer_shared.js";
 function getFastGroupKey(group: LGraphGroup) {
   const graphId = group.graph?.id ?? app.graph.id;
   return `${graphId}:${(group as any).id ?? group.title}`;
@@ -47,6 +54,11 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
   override serialize_widgets = false;
 
   protected helpActions = "mute and unmute";
+
+  private readonly subgraphBridge = new SubgraphPromotionBridge(
+    this,
+    (widget) => !!widget?.fastGroupKey,
+  );
 
   static "@matchColors" = {
     type: "combo",
@@ -104,25 +116,19 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
    * this LiteGraph build, so that method is wrapped here.
    */
   private hookPropertyChanges() {
-    const watched = new Set([
-      PROPERTY_MATCH_COLORS,
-      PROPERTY_MATCH_TITLE,
-      PROPERTY_SHOW_NAV,
-      PROPERTY_SHOW_ALL_GRAPHS,
-      PROPERTY_SORT,
-      PROPERTY_SORT_CUSTOM_ALPHA,
-      PROPERTY_RESTRICTION,
-    ]);
-    const original = (this as any).setProperty;
-    if (typeof original !== "function" || (this as any).__rgthreePropsHooked) return;
-    (this as any).__rgthreePropsHooked = true;
-    (this as any).setProperty = (name: string, value: unknown) => {
-      const result = original.call(this, name, value);
-      if (watched.has(name)) {
-        FAST_GROUPS_SERVICE.refreshNow();
-      }
-      return result;
-    };
+    hookControllerProperties(
+      this,
+      new Set([
+        PROPERTY_MATCH_COLORS,
+        PROPERTY_MATCH_TITLE,
+        PROPERTY_SHOW_NAV,
+        PROPERTY_SHOW_ALL_GRAPHS,
+        PROPERTY_SORT,
+        PROPERTY_SORT_CUSTOM_ALPHA,
+        PROPERTY_RESTRICTION,
+      ]),
+      () => FAST_GROUPS_SERVICE.refreshNow(),
+    );
   }
 
   override configure(info: any): void {
@@ -135,112 +141,58 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
 
   override onAdded(graph: TLGraph): void {
     FAST_GROUPS_SERVICE.addFastGroupNode(this);
+    this.subgraphBridge.hook(graph);
   }
 
   override onRemoved(): void {
+    this.subgraphBridge.dispose();
     FAST_GROUPS_SERVICE.removeFastGroupNode(this);
   }
 
   refreshWidgets() {
-    const canvas = app.canvas as TLGraphCanvas;
     let sort = this.getPropString(PROPERTY_SORT, '') || "position";
-    let customAlphabet: string[] | null = null;
+    let customAlpha = "";
     if (sort === "custom alphabet") {
-      const customAlphaStr = this.getPropString(PROPERTY_SORT_CUSTOM_ALPHA, '').replace(/\n/g, "");
-      if (customAlphaStr && customAlphaStr.trim()) {
-        customAlphabet = customAlphaStr.includes(",")
-          ? customAlphaStr.toLocaleLowerCase().split(",")
-          : customAlphaStr.toLocaleLowerCase().trim().split("");
-      }
-      if (!customAlphabet?.length) {
+      customAlpha = this.getPropString(PROPERTY_SORT_CUSTOM_ALPHA, '').replace(/\n/g, "");
+      const hasAlpha = customAlpha.includes(",")
+        ? customAlpha.split(",").some((entry) => entry.trim())
+        : customAlpha.trim();
+      if (!hasAlpha) {
         sort = "alphanumeric";
-        customAlphabet = null;
+        customAlpha = "";
       }
     }
 
-    const groups = [...FAST_GROUPS_SERVICE.getGroups(sort)];
-    // The service will return pre-sorted groups for alphanumeric and position. If this node has a
-    // custom sort, then we need to sort it manually.
-    if (customAlphabet?.length) {
-      groups.sort((a, b) => {
-        let aIndex = -1;
-        let bIndex = -1;
-        // Loop and find indexes. As we're finding multiple, a single for loop is more efficient.
-        for (const [index, alpha] of customAlphabet!.entries()) {
-          aIndex =
-            aIndex < 0 ? (a.title.toLocaleLowerCase().startsWith(alpha) ? index : -1) : aIndex;
-          bIndex =
-            bIndex < 0 ? (b.title.toLocaleLowerCase().startsWith(alpha) ? index : -1) : bIndex;
-          if (aIndex > -1 && bIndex > -1) {
-            break;
-          }
-        }
-        // Now compare.
-        if (aIndex > -1 && bIndex > -1) {
-          const ret = aIndex - bIndex;
-          if (ret === 0) {
-            return a.title.localeCompare(b.title);
-          }
-          return ret;
-        } else if (aIndex > -1) {
-          return -1;
-        } else if (bIndex > -1) {
-          return 1;
-        }
-        return a.title.localeCompare(b.title);
-      });
+    let groups = [...FAST_GROUPS_SERVICE.getGroups(sort)];
+    // The service returns pre-sorted groups for alphanumeric and position; only the custom
+    // alphabet has to be applied here.
+    if (sort === "custom alphabet") {
+      groups = sortByProperty(
+        groups,
+        sort,
+        customAlpha,
+        (group) => group.title,
+        (group) => group._pos as [number, number],
+      );
     }
 
-    // See if we're filtering by colors, and match against the built-in keywords and actuial hex
-    // values.
-    let filterColors = (
-      (this.properties?.[PROPERTY_MATCH_COLORS] as string)?.split(",") || []
-    ).filter((c) => c.trim());
-    if (filterColors.length) {
-      filterColors = filterColors.map((color) => {
-        color = color.trim().toLocaleLowerCase();
-        if (LGraphCanvas.node_colors[color]) {
-          color = LGraphCanvas.node_colors[color]!.groupcolor;
-        }
-        color = color.replace("#", "").toLocaleLowerCase();
-        if (color.length === 3) {
-          color = color.replace(/(.)(.)(.)/, "$1$1$2$2$3$3");
-        }
-        return `#${color}`;
-      });
-    }
+    const filterColors = normalizeColorList(
+      (this.properties?.[PROPERTY_MATCH_COLORS] as string) ?? "",
+      (color) => LGraphCanvas.node_colors[color]?.groupcolor,
+    );
+    const matchTitle = this.getPropString(PROPERTY_MATCH_TITLE, '').trim();
+    const showAllGraphs = this.properties?.[PROPERTY_SHOW_ALL_GRAPHS];
+    const visibleGroups = filterByTitleAndColor(
+      groups,
+      matchTitle,
+      filterColors,
+      (group) => group.title,
+      (group) => group.color,
+    ).filter((group) => showAllGraphs || group.graph === app.canvas.getCurrentGraph());
 
     // Go over the groups
     let index = 0;
-    for (const group of groups) {
-      if (filterColors.length) {
-        let groupColor = group.color?.replace("#", "").trim().toLocaleLowerCase();
-        if (!groupColor) {
-          continue;
-        }
-        if (groupColor.length === 3) {
-          groupColor = groupColor.replace(/(.)(.)(.)/, "$1$1$2$2$3$3");
-        }
-        groupColor = `#${groupColor}`;
-        if (!filterColors.includes(groupColor)) {
-          continue;
-        }
-      }
-      const matchTitle = this.getPropString(PROPERTY_MATCH_TITLE, '').trim();
-      if (matchTitle) {
-        try {
-          if (!new RegExp(matchTitle, "i").exec(group.title)) {
-            continue;
-          }
-        } catch (e) {
-          console.error(e);
-          continue;
-        }
-      }
-      const showAllGraphs = this.properties?.[PROPERTY_SHOW_ALL_GRAPHS];
-      if (!showAllGraphs && group.graph !== app.canvas.getCurrentGraph()) {
-        continue;
-      }
+    for (const group of visibleGroups) {
       let isDirty = false;
       const widgetLabel = `Enable ${group.title}`;
       const groupKey = getFastGroupKey(group);
@@ -289,8 +241,31 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
       this.removeWidget(index);
     }
 
+    // Drop BOOLEAN slots whose row is gone, mirroring the per-node controller. A slot restored by
+    // configure() would otherwise outlive its row and keep a promoted input attached to a switch
+    // that no longer exists.
+    if (this.inputs) {
+      for (let i = this.inputs.length - 1; i >= 0; i--) {
+        const input = this.inputs[i] as any;
+        const isRowSlot = (this.widgets ?? []).some((w: any) => w.inputSlot === input);
+        if (!isRowSlot && input.type === "BOOLEAN") {
+          this.removeInput(i);
+        }
+      }
+    }
+
     // Re-apply the Nodes 2.0 arrows; the classic canvas draws its own.
+    this.subgraphBridge.bindRows();
     syncNavArrows(this, !!this.properties?.[PROPERTY_SHOW_NAV]);
+  }
+
+  /**
+   * Mirrors a row's value into its promoted hosts after the group's state changed from inside.
+   * Called from the row and from the group-member watcher, so a manually muted or bypassed
+   * member is reflected on the subgraph node and its IO panel as well.
+   */
+  syncPromotedWidgetsFromSource(sourceWidget: any): void {
+    this.subgraphBridge.syncFromRow(sourceWidget);
   }
 
   /**
@@ -303,33 +278,13 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
    * does not match what the platform calls it with on this node type.
    */
   onPointerDown(pointer: any, node: any, canvas: any): boolean {
-    if (!this.properties?.[PROPERTY_SHOW_NAV]) {
-      return false;
-    }
-
-    const graphMouse = canvas?.graph_mouse;
-    if (!Array.isArray(graphMouse) || graphMouse.length < 2) {
-      return false;
-    }
-
-    const nodePos = node?.pos ?? [0, 0];
-    const pos: [number, number] = [
-      graphMouse[0] - nodePos[0],
-      graphMouse[1] - nodePos[1],
-    ];
-    const width = node?.size?.[0] ?? this.size[0];
-    const height = (globalThis as any).LiteGraph?.NODE_WIDGET_HEIGHT ?? 20;
-
-    for (const row of this.widgets ?? []) {
-      const widget = row as any;
-      if (!(widget.nodeKey ?? widget.fastGroupKey)) continue;
-      const top = typeof widget.last_y === "number" ? widget.last_y : null;
-      if (top == null) continue;
-      if (!isOnNavArrow(pos, width, top, height)) continue;
-      widget.jumpToTarget?.();
-      return true;
-    }
-    return false;
+    return hitTestRowArrow(
+      this,
+      node,
+      canvas,
+      (row) => !!(row?.nodeKey ?? row?.fastGroupKey),
+      () => !!this.properties?.[PROPERTY_SHOW_NAV],
+    );
   }
 
   /** Reports only the space the content needs; see `BaseAnyInputConnectedNode.computeSize`. */
@@ -448,25 +403,11 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
    * there is an element instead (`nav_button.ts`).
    */
   private installArrowOverlay() {
-    const base = this.drawWidgets?.bind(this);
-    if (!base) {
-      return;
-    }
-    (this as any).drawWidgets = (ctx: CanvasRenderingContext2D, options: any) => {
-      base(ctx, options);
-      if (!this.properties?.[PROPERTY_SHOW_NAV] || (globalThis as any).LiteGraph?.vueNodesMode) {
-        return;
-      }
-      const width = this.size[0];
-      const height = (globalThis as any).LiteGraph?.NODE_WIDGET_HEIGHT ?? 20;
-      for (const row of this.widgets ?? []) {
-        const widget = row as any;
-        if (!(widget.nodeKey ?? widget.fastGroupKey)) continue;
-        const top = typeof widget.last_y === "number" ? widget.last_y : null;
-        if (top == null) continue;
-        drawNavArrow(ctx, widget, width, top, height);
-      }
-    };
+    installRowArrowOverlay(
+      this,
+      (row) => !!(row?.nodeKey ?? row?.fastGroupKey),
+      () => !!this.properties?.[PROPERTY_SHOW_NAV],
+    );
   }
 
 }
@@ -553,7 +494,18 @@ function createFastGroupsToggleRowWidget(
 
   widget.fastGroupKey = fastGroupKey;
   widget.group = group;
-  widget.inputSlot = node.addInput(fastGroupKey, "BOOLEAN", {widget, label}) ?? null;
+  // Reuse the slot restored by configure(), exactly like the per-node controller. A promoted
+  // subgraph input stays attached to that original slot, so appending a duplicate would leave
+  // the host switch bound to a row the platform no longer sees.
+  const slot =
+    node.inputs?.find(
+      (input: any) => input?.name === fastGroupKey && input?.type === "BOOLEAN",
+    ) ?? node.addInput(fastGroupKey, "BOOLEAN", {widget, label});
+  if (slot) {
+    slot.widget = widget;
+    slot.label = label;
+  }
+  widget.inputSlot = slot ?? null;
 
   /**
    * Applies this row's state to every node in the group, honouring the toggle
@@ -565,19 +517,7 @@ function createFastGroupsToggleRowWidget(
       (n) => n.mode === LiteGraph.ALWAYS,
     );
     let newValue = force != null ? force : !hasAnyActiveNodes;
-    if (skipOtherNodeCheck !== true) {
-      if (newValue && node.getPropString(PROPERTY_RESTRICTION, "").includes(" one")) {
-        for (const other of node.widgets) {
-          if (other !== widget && typeof (other as any).doModeChange === "function") {
-            (other as any).doModeChange(false, true);
-          }
-        }
-      } else if (!newValue && node.properties?.[PROPERTY_RESTRICTION] === "always one") {
-        newValue = node.widgets.every(
-          (other) => other === widget || !(other as any).value,
-        );
-      }
-    }
+    newValue = applyToggleRestriction(node, widget, newValue, skipOtherNodeCheck);
     changeModeOfNodes(
       getGroupNodes(widget.group),
       newValue ? node.modeOn : node.modeOff,
@@ -585,14 +525,13 @@ function createFastGroupsToggleRowWidget(
     widget.group.rgthree_hasAnyActiveNode = newValue;
     // Native row; it repaints itself.
     widget.value = newValue;
+    // Keep a promoted host / IO panel value in step even when the group was empty and no member
+    // mode change fired the watcher.
+    node.syncPromotedWidgetsFromSource?.(widget);
   };
 
   /** True when a link drives this switch instead of the user. */
-  widget.isDrivenByLink = () => {
-    const index = node.inputs?.indexOf(widget.inputSlot);
-    if (index == null || index < 0) return false;
-    return node.getInputLink?.(index) != null;
-  };
+  widget.isDrivenByLink = () => isDrivenByExternalLink(node, widget.inputSlot);
 
   /**
    * Centres the canvas on the group this row controls.
@@ -628,13 +567,27 @@ function createFastGroupsToggleRowWidget(
       return;
     }
     widget.value = active;
+    // A member was muted/bypassed/restored outside this row; mirror the aggregate onto any
+    // promoted host so the subgraph node and IO panel do not keep a stale switch.
+    node.syncPromotedWidgetsFromSource?.(widget);
   };
+  const unwatchMembers: Array<() => void> = [];
   widget.watchGroupMembers = () => {
     for (const member of getGroupNodes(group)) {
-      watchNodeMode(member, syncFromGroup);
+      unwatchMembers.push(watchNodeMode(member, syncFromGroup));
     }
   };
   widget.watchGroupMembers();
+
+  // A group can disappear from the graph, which removes its row. Drop the member watchers with
+  // it; otherwise every listener keeps firing for a row that is no longer on the canvas.
+  const previousOnRemove = widget.onRemove;
+  widget.onRemove = () => {
+    for (const off of unwatchMembers.splice(0)) {
+      off();
+    }
+    previousOnRemove?.call(widget);
+  };
 
   widget.onPointerDown = (pointer: any, host: any, canvas: any): boolean => {
     if (!node.properties?.[PROPERTY_SHOW_NAV]) {

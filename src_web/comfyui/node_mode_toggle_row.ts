@@ -1,5 +1,6 @@
 import type {LGraphNode} from "@comfyorg/frontend";
-import {changeModeOfNodes} from "./utils.js";
+import {applyToggleRestriction} from "./mode_changer_shared.js";
+import {isDrivenByExternalLink, changeModeOfNodes} from "./utils.js";
 import {scheduleNavButton} from "./nav_button.js";
 import {watchNodeMode} from "./mode_watch.js";
 
@@ -150,8 +151,10 @@ export function createNodeModeToggleRowWidget(
     label,
     targetNode.mode === controller.modeOn,
     (value: boolean) => {
-      // Only user interaction reaches here; programmatic writes set `.value` directly.
-      changeModeOfNodes(targetNode, value ? controller.modeOn : controller.modeOff);
+      // User click only; programmatic writes set `.value` directly. Routed through
+      // `doModeChange` so the toggle restriction is applied on a click too — calling
+      // `changeModeOfNodes` here directly would skip it and let every row switch freely.
+      widget.doModeChange(value);
     },
     // Mirrors ComfyUI's own `useBooleanWidget`: only `label_on`/`label_off` from a node
     // definition are passed through, and neither is set here, so both stay undefined and
@@ -167,26 +170,32 @@ export function createNodeModeToggleRowWidget(
   widget.targetNode = targetNode;
 
   // The socket. `widget` links the slot to this toggle so the platform keeps the two in
-  // sync and recognises the pair as one input.
-  const slot = controller.addInput(nodeKey, "BOOLEAN", {widget, label});
+  // sync and recognises the pair as one input. During configure(), the serialized slot and its
+  // link have already been restored: reuse that slot by its stable nodeKey instead of appending a
+  // replacement. The stabilization pass removes unclaimed old slots, which would otherwise delete
+  // the original slot and disconnect a promoted subgraph input.
+  const slot =
+    controller.inputs?.find(
+      (input: any) => input?.name === nodeKey && input?.type === "BOOLEAN",
+    ) ?? controller.addInput(nodeKey, "BOOLEAN", {widget, label});
+  slot.widget = widget;
+  slot.label = label;
   widget.inputSlot = slot ?? null;
 
   /**
    * Applies a mode to the controlled node and reflects it on the widget.
    * Shared by the click handler and the controller's bulk actions.
    */
-  widget.doModeChange = (turnOn: boolean) => {
+  widget.doModeChange = (force?: boolean, skipOtherNodeCheck?: boolean) => {
+    let turnOn = force != null ? force : !widget.value;
+    turnOn = applyToggleRestriction(controller, widget, turnOn, skipOtherNodeCheck);
     changeModeOfNodes(targetNode, turnOn ? controller.modeOn : controller.modeOff);
     // The row is a native widget, so it repaints itself; the canvas needs no nudge here.
     widget.value = turnOn;
   };
 
   /** True when a link is driving this switch instead of the user. */
-  widget.isDrivenByLink = () => {
-    const index = controller.inputs?.indexOf(widget.inputSlot);
-    if (index == null || index < 0) return false;
-    return controller.getInputLink?.(index) != null;
-  };
+  widget.isDrivenByLink = () => isDrivenByExternalLink(controller, widget.inputSlot);
 
   /**
    * Centres the canvas on the node this row controls.
@@ -215,13 +224,18 @@ export function createNodeModeToggleRowWidget(
    * Without this the row keeps showing whatever it last set, which makes a manually bypassed
    * node look enabled here.
    */
-  watchNodeMode(targetNode, () => {
+  const unwatchMode = watchNodeMode(targetNode, () => {
     const shouldBeOn = targetNode.mode === controller.modeOn;
-    if (widget.value === shouldBeOn) {
-      return;
+    if (widget.value !== shouldBeOn) {
+      widget.value = shouldBeOn;
     }
-    widget.value = shouldBeOn;
+    controller.syncPromotedWidgetsFromSource?.(widget);
   });
+  const previousOnRemove = widget.onRemove;
+  widget.onRemove = () => {
+    unwatchMode();
+    previousOnRemove?.call(widget);
+  };
 
   widget.onPointerDown = (pointer: any, node: any, canvas: any): boolean => {
     if (!controller.properties?.["showNav"]) {
@@ -249,4 +263,81 @@ export function createNodeModeToggleRowWidget(
   };
 
   return widget;
+}
+
+/**
+ * Draws row arrows after the platform has drawn the widgets.
+ *
+ * The canvas paints a node's widgets *after* `onDrawForeground`, so drawing there would put the
+ * arrow under the pill. Wrapping `drawWidgets` is the only place that runs after the widgets are
+ * on screen. Nodes 2.0 paints rows as DOM and never reaches this; its arrow is an element instead.
+ */
+export function installRowArrowOverlay(
+  controller: any,
+  isRow: (widget: any) => boolean,
+  showNav: () => boolean,
+): void {
+  const base = controller.drawWidgets?.bind(controller);
+  if (!base) {
+    return;
+  }
+  controller.drawWidgets = (ctx: CanvasRenderingContext2D, options: any) => {
+    base(ctx, options);
+    if (!showNav() || (globalThis as any).LiteGraph?.vueNodesMode) {
+      return;
+    }
+    const width = controller.size[0];
+    const height = (globalThis as any).LiteGraph?.NODE_WIDGET_HEIGHT ?? 20;
+    for (const row of controller.widgets ?? []) {
+      if (!isRow(row)) {
+        continue;
+      }
+      const top = typeof row.last_y === "number" ? row.last_y : null;
+      if (top == null) {
+        continue;
+      }
+      drawNavArrow(ctx, row, width, top, height);
+    }
+  };
+}
+
+/**
+ * Claims a click on a row's arrow before the toggle widget sees it.
+ *
+ * Returning `true` stops the switch underneath from also toggling. `onPointerDown` is the hook
+ * the platform consults before handing the event to the widget's own handler.
+ */
+export function hitTestRowArrow(
+  controller: any,
+  node: any,
+  canvas: any,
+  isRow: (widget: any) => boolean,
+  showNav: () => boolean,
+): boolean {
+  if (!showNav()) {
+    return false;
+  }
+  const graphMouse = canvas?.graph_mouse;
+  if (!Array.isArray(graphMouse) || graphMouse.length < 2) {
+    return false;
+  }
+  const nodePos = node?.pos ?? [0, 0];
+  const pos: [number, number] = [graphMouse[0] - nodePos[0], graphMouse[1] - nodePos[1]];
+  const width = node?.size?.[0] ?? controller.size[0];
+  const height = (globalThis as any).LiteGraph?.NODE_WIDGET_HEIGHT ?? 20;
+  for (const row of controller.widgets ?? []) {
+    if (!isRow(row)) {
+      continue;
+    }
+    const top = typeof row.last_y === "number" ? row.last_y : null;
+    if (top == null) {
+      continue;
+    }
+    if (!isOnNavArrow(pos, width, top, height)) {
+      continue;
+    }
+    row.jumpToTarget?.();
+    return true;
+  }
+  return false;
 }

@@ -140,8 +140,8 @@
   --padding-x: 16px;
   position: relative;
   cursor: pointer;
-  /* 扁平化：移除拟物化的外阴影、双层内阴影、渐变叠加与 mix-blend-mode， */
-  /* 改为纯色底 + 1px 边框，与 ComfyUI 官方按钮观感一致。 */
+  /* 扁平化：移除拟物化的外阴影、双层内阴影、渐变叠加与 mix-blend-mode，
+   * 改为纯色底 + 1px 边框，与 ComfyUI 官方按钮观感一致。 */
   border: 1px solid var(--border);
   border-radius: 0.33rem;
   background: var(--secondary);
@@ -159,6 +159,7 @@
   flex-direction: row;
   align-items: center;
   justify-content: center;
+  /* 原拟物化的内阴影/渐变伪元素，扁平化后彻底停用 */
 }
 :not(#fakeid) .rgthree-button::before, :not(#fakeid) .rgthree-button::after {
   content: none;
@@ -170,6 +171,9 @@
 :not(#fakeid) .rgthree-button:active {
   background: var(--muted);
   box-shadow: none;
+}
+:not(#fakeid) .rgthree-button {
+  /* 按下时不再有位移效果（原拟物化特征） */
 }
 :not(#fakeid) .rgthree-button:active::before, :not(#fakeid) .rgthree-button:active::after {
   box-shadow: none;
@@ -189,6 +193,9 @@
   border-color: var(--color-azure-600);
   color: var(--color-white);
 }
+:not(#fakeid) .rgthree-button {
+  /* 绿色变体同样去掉渐变叠加，改用语义色 */
+}
 :not(#fakeid) .rgthree-button.-green {
   background: var(--color-green-700);
   border-color: var(--color-green-700);
@@ -206,21 +213,16 @@
 }
 :not(#fakeid) .rgthree-button[disabled] {
   box-shadow: none;
-  background: var(--muted) !important;
-  border-color: var(--border);
-  color: var(--muted-foreground);
+  background: #666 !important;
+  color: #aaa;
   pointer-events: none;
-  opacity: 0.6;
 }
 :not(#fakeid) .rgthree-button[disabled]::before, :not(#fakeid) .rgthree-button[disabled]::after {
   display: none;
 }
-/* 与 ComfyUI 原生工具组保持一致：容器本身不画底色和描边。 */
-/* 完全复刻 ComfyUI 官方 .comfyui-button-group 的定义：
- *   border-radius: 4px; display: flex; overflow: hidden;
- * 官方容器【没有 background，没有 border】，深色块来自按钮自身的悬停/基础底色。 */
-/* 连体块容器：共享深色底 + 圆角，overflow 裁出整体圆角。 */
+
 :not(#fakeid) .rgthree-comfybar-top-button-group {
+  /* 连体块容器：共享深色底 + 圆角，overflow 裁出整体圆角。 */
   font-size: 0;
   flex: 0 0 auto;
   display: flex;
@@ -232,7 +234,9 @@
   overflow: hidden;
 }
 
-/* 组内按钮：自身透明、无独立圆角，由容器统一裁切，视觉上连成一块。 */
+/* 与 ComfyUI 官方 Button 的 muted-textonly 变体保持一致：
+ *   bg-transparent text-muted-foreground hover:bg-accent
+ * 即：无底色、无边框、图标用次要文字色，只有悬停时才浮现浅底。 */
 :not(#fakeid) .rgthree-comfybar-top-button-group .rgthree-comfybar-top-button {
   margin: 0;
   flex: 0 0 auto;
@@ -240,22 +244,18 @@
   min-width: 32px;
   padding: 0 8px;
   border: none;
+  /* 组内按钮：自身透明、无独立圆角，由容器统一裁切，视觉上连成一块。 */
   border-radius: 0;
   background: transparent;
   color: var(--foreground);
   box-shadow: none;
   transition: background-color 0.12s ease, color 0.12s ease;
 }
-/* -primary 与普通按钮保持一致，避免主次配色造成的不统一 */
 :not(#fakeid) .rgthree-comfybar-top-button-group .rgthree-comfybar-top-button.-primary {
-  background: var(--secondary);
+  background: transparent;
   color: var(--foreground);
 }
 :not(#fakeid) .rgthree-comfybar-top-button-group .rgthree-comfybar-top-button:hover {
-  background: var(--accent);
-  color: var(--foreground);
-}
-.rgthree-comfybar-top-button-group .rgthree-comfybar-top-button.-primary:hover {
   background: var(--accent);
   color: var(--foreground);
 }
@@ -267,6 +267,7 @@
   width: 20px;
   height: 20px;
 }
+
 .rgthree-dialog {
   outline: 0;
   border: 0;
@@ -390,6 +391,56 @@
 
 body.rgthree-dialog-open > *:not(.rgthree-dialog):not(.rgthree-top-messages-container) {
   filter: blur(5px);
+}
+
+/* The panel's `colors` control prints its own label, and the panel row prints one too, so
+   the name shows twice. The row's label is the one worth keeping: it stays editable when
+   the row is renamed, and it lines up with every other row. */
+[data-testid=colors] > span.shrink-0.truncate {
+  display: none;
+}
+
+/* Settings editor opened from the node's context menu. */
+.rgthree-properties-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 440px;
+}
+.rgthree-properties-form .rgthree-property-row {
+  display: grid;
+  grid-template-columns: 140px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  cursor: default;
+}
+.rgthree-properties-form .rgthree-property-label {
+  text-align: right;
+  opacity: 0.85;
+}
+.rgthree-properties-form .rgthree-property-hint {
+  grid-column: 2;
+  font-size: 0.85em;
+  opacity: 0.6;
+  margin-top: -4px;
+}
+.rgthree-properties-form .rgthree-property-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 10px;
+  border: 1px solid var(--border-color, #4e4e4e);
+  border-radius: 6px;
+  background: var(--comfy-input-bg, #222);
+  color: inherit;
+  font: inherit;
+  outline: none;
+}
+.rgthree-properties-form .rgthree-property-input:focus {
+  border-color: var(--comfy-input-text-active, #5b8dd9);
+}
+.rgthree-properties-form input[type=checkbox].rgthree-property-input {
+  width: auto;
+  justify-self: start;
 }
 
 .rgthree-menu {
@@ -709,54 +760,4 @@ body:not([style*=grid]):not([class*=grid]) rgthree-progress-bar.rgthree-pos-bott
   height: 20px;
   background: url(/rgthree/logo.svg?bg=transparent&fg=%2393c5fd);
   background-size: 100% 100%;
-}
-
-/* The panel's `colors` control prints its own label, and the panel row prints one too, so
-   the name shows twice. The row's label is the one worth keeping: it stays editable when
-   the row is renamed, and it lines up with every other row. */
-[data-testid="colors"] > span.shrink-0.truncate {
-  display: none;
-}
-
-/* Settings editor opened from the node's context menu. */
-.rgthree-properties-form {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 440px;
-}
-.rgthree-properties-form .rgthree-property-row {
-  display: grid;
-  grid-template-columns: 140px minmax(0, 1fr);
-  align-items: center;
-  gap: 12px;
-  cursor: default;
-}
-.rgthree-properties-form .rgthree-property-label {
-  text-align: right;
-  opacity: 0.85;
-}
-.rgthree-properties-form .rgthree-property-hint {
-  grid-column: 2;
-  font-size: 0.85em;
-  opacity: 0.6;
-  margin-top: -4px;
-}
-.rgthree-properties-form .rgthree-property-input {
-  width: 100%;
-  box-sizing: border-box;
-  padding: 6px 10px;
-  border: 1px solid var(--border-color, #4e4e4e);
-  border-radius: 6px;
-  background: var(--comfy-input-bg, #222);
-  color: inherit;
-  font: inherit;
-  outline: none;
-}
-.rgthree-properties-form .rgthree-property-input:focus {
-  border-color: var(--comfy-input-text-active, #5b8dd9);
-}
-.rgthree-properties-form input[type="checkbox"].rgthree-property-input {
-  width: auto;
-  justify-self: start;
 }

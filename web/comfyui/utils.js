@@ -414,6 +414,18 @@ export const SUBGRAPH_INPUT_ID = "-10";
 function isSubgraphInputId(id) {
     return id != null && String(id) === SUBGRAPH_INPUT_ID;
 }
+export function isDrivenByExternalLink(node, slot) {
+    var _a, _b, _c;
+    const index = (_a = node === null || node === void 0 ? void 0 : node.inputs) === null || _a === void 0 ? void 0 : _a.indexOf(slot);
+    if (index == null || index < 0) {
+        return false;
+    }
+    const link = (_c = (_b = node).getInputLink) === null || _c === void 0 ? void 0 : _c.call(_b, index);
+    if (!link) {
+        return false;
+    }
+    return !isSubgraphInputId(link.origin_id);
+}
 function walkGraph(graph, callback, seen = new Set()) {
     var _a;
     if (!graph || seen.has(graph))
@@ -847,7 +859,10 @@ export function getOutputNodes(nodes) {
 }
 export function changeModeOfNodes(nodeOrNodes, mode) {
     reduceNodesDepthFirst(nodeOrNodes, (n) => {
+        if (n.mode === mode)
+            return;
         n.mode = mode;
+        n.setDirtyCanvas(true, true);
     });
 }
 export function reduceNodesDepthFirst(nodeOrNodes, reduceFn, reduceTo) {

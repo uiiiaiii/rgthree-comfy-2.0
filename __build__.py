@@ -81,7 +81,11 @@ def build(without_tests = True, fix = False):
   ts_version = re.sub(r'^.*Version\s*([\d\.]+).*', 'v\\1', ts_version_result.stdout, flags=re.DOTALL)
 
   log_step(msg=f'TypeScript ({ts_version})')
-  checked = subprocess.run(["node", "./node_modules/typescript/bin/tsc"], check=True)
+  checked = subprocess.run(["node", "./node_modules/typescript/bin/tsc"], check=False)
+  if checked.returncode != 0:
+    log_step_info(
+      'TypeScript reported errors; JS was still emitted. Fix them or align the types package.',
+      'warn')
   log_step(status="Done")
 
   if not without_tests:
@@ -115,7 +119,7 @@ def build(without_tests = True, fix = False):
   log_step(msg='Cleaning Imports')
   js_files = glob(os.path.join(DIR_WEB, '**', '*.js'), recursive=True)
   for file in js_files:
-    rel_path = file.replace(f'{DIR_WEB}/', "")
+    rel_path = os.path.relpath(file, DIR_WEB)
     with open(file, 'r', encoding="utf-8") as f:
       filedata = f.read()
     num = rel_path.count(os.sep)

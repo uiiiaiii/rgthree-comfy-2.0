@@ -129,16 +129,32 @@ function startRebuildWatcher() {
     }
     watcherStarted = true;
     const resync = () => {
-        var _a, _b;
-        var _c, _d, _e;
+        var _a, _b, _c, _d, _e;
+        var _f, _g, _h, _j, _k;
         const app = globalThis.app;
-        for (const node of (_c = (_a = app === null || app === void 0 ? void 0 : app.graph) === null || _a === void 0 ? void 0 : _a._nodes) !== null && _c !== void 0 ? _c : []) {
-            const enabled = !!((_b = node.properties) === null || _b === void 0 ? void 0 : _b["showNav"]);
-            for (const widget of (_d = node.widgets) !== null && _d !== void 0 ? _d : []) {
-                if (!((_e = widget.nodeKey) !== null && _e !== void 0 ? _e : widget.fastGroupKey)) {
-                    continue;
+        const graphs = new Set();
+        const current = (_f = (_b = (_a = app === null || app === void 0 ? void 0 : app.canvas) === null || _a === void 0 ? void 0 : _a.getCurrentGraph) === null || _b === void 0 ? void 0 : _b.call(_a)) !== null && _f !== void 0 ? _f : app === null || app === void 0 ? void 0 : app.graph;
+        if (current) {
+            graphs.add(current);
+        }
+        if (app === null || app === void 0 ? void 0 : app.graph) {
+            graphs.add(app.graph);
+        }
+        const root = (_g = app === null || app === void 0 ? void 0 : app.rootGraph) !== null && _g !== void 0 ? _g : (_c = app === null || app === void 0 ? void 0 : app.graph) === null || _c === void 0 ? void 0 : _c.rootGraph;
+        if ((_d = root === null || root === void 0 ? void 0 : root.subgraphs) === null || _d === void 0 ? void 0 : _d.values) {
+            for (const definition of root.subgraphs.values()) {
+                graphs.add(definition);
+            }
+        }
+        for (const graph of graphs) {
+            for (const node of (_h = graph === null || graph === void 0 ? void 0 : graph._nodes) !== null && _h !== void 0 ? _h : []) {
+                const enabled = !!((_e = node.properties) === null || _e === void 0 ? void 0 : _e["showNav"]);
+                for (const widget of (_j = node.widgets) !== null && _j !== void 0 ? _j : []) {
+                    if (!((_k = widget.nodeKey) !== null && _k !== void 0 ? _k : widget.fastGroupKey)) {
+                        continue;
+                    }
+                    syncNavButton(node, widget, enabled);
                 }
-                syncNavButton(node, widget, enabled);
             }
         }
     };

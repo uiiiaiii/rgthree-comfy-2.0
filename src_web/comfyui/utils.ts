@@ -14,7 +14,6 @@ import type {
   ISlotType,
   LGraphNodeConstructor,
   LGraphEventMode,
-  NodeProperty,
   LinkDirection,
   Point,
   ComfyApp,
@@ -70,7 +69,7 @@ export const LAYOUT_CLOCKWISE = ["Top", "Right", "Bottom", "Left"];
 interface MenuConfig {
   name: string | ((node: TLGraphNode) => string);
   property?: string;
-  prepareValue?: (value: NodeProperty | undefined, node: TLGraphNode) => any;
+  prepareValue?: (value: any, node: TLGraphNode) => any;
   callback?: (node: TLGraphNode, value?: string) => void;
   subMenuOptions?: (string | null)[] | ((node: TLGraphNode) => (string | null)[]);
 }
@@ -667,6 +666,25 @@ export const SUBGRAPH_INPUT_ID = "-10";
 /** True when a link origin refers to a subgraph's virtual input node rather than a node. */
 function isSubgraphInputId(id: LinkId | string | number | null | undefined): boolean {
   return id != null && String(id) === SUBGRAPH_INPUT_ID;
+}
+
+/**
+ * True when `slot` is fed by a real upstream node, as opposed to a boundary link created by
+ * promoting the slot's widget to a subgraph input.
+ *
+ * The distinction matters to controllers: a promoted boundary link is the row feeding itself
+ * through the subgraph interface, so the row must keep tracking its target's mode.
+ */
+export function isDrivenByExternalLink(node: TLGraphNode, slot: unknown): boolean {
+  const index = (node as any)?.inputs?.indexOf(slot);
+  if (index == null || index < 0) {
+    return false;
+  }
+  const link: any = (node as any).getInputLink?.(index);
+  if (!link) {
+    return false;
+  }
+  return !isSubgraphInputId(link.origin_id);
 }
 
 /**
@@ -1298,7 +1316,9 @@ export function getOutputNodes(nodes: TLGraphNode[]) {
  */
 export function changeModeOfNodes(nodeOrNodes: TLGraphNode | TLGraphNode[], mode: LGraphEventMode) {
   reduceNodesDepthFirst(nodeOrNodes, (n) => {
+    if (n.mode === mode) return;
     n.mode = mode;
+    n.setDirtyCanvas(true, true);
   });
 }
 

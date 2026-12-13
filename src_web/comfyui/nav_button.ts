@@ -193,13 +193,31 @@ function startRebuildWatcher(): void {
 
   const resync = () => {
     const app = (globalThis as any).app;
-    for (const node of app?.graph?._nodes ?? []) {
-      const enabled = !!node.properties?.["showNav"];
-      for (const widget of node.widgets ?? []) {
-        if (!(widget.nodeKey ?? widget.fastGroupKey)) {
-          continue;
+    // Rows are rebuilt when the canvas switches graphs (entering a subgraph), so the observer has
+    // to look at the current graph and every subgraph definition, not just the root graph.
+    const graphs = new Set<any>();
+    const current = app?.canvas?.getCurrentGraph?.() ?? app?.graph;
+    if (current) {
+      graphs.add(current);
+    }
+    if (app?.graph) {
+      graphs.add(app.graph);
+    }
+    const root = app?.rootGraph ?? app?.graph?.rootGraph;
+    if (root?.subgraphs?.values) {
+      for (const definition of root.subgraphs.values()) {
+        graphs.add(definition);
+      }
+    }
+    for (const graph of graphs) {
+      for (const node of graph?._nodes ?? []) {
+        const enabled = !!node.properties?.["showNav"];
+        for (const widget of node.widgets ?? []) {
+          if (!(widget.nodeKey ?? widget.fastGroupKey)) {
+            continue;
+          }
+          syncNavButton(node, widget, enabled);
         }
-        syncNavButton(node, widget, enabled);
       }
     }
   };
