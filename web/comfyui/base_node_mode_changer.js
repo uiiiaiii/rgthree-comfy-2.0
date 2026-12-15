@@ -283,7 +283,8 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         this.subgraphBridge.hook(graph);
     }
     collectAutomaticNodes() {
-        var _a;
+        var _a, _b;
+        var _c;
         const controllerTypes = new Set([
             NodeTypesString.FAST_MUTER,
             NodeTypesString.FAST_BYPASSER,
@@ -292,11 +293,12 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
             NodeTypesString.FAST_ACTIONS_BUTTON,
         ]);
         const showAllGraphs = ((_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_ALL_GRAPHS]) !== false;
+        const root = (_c = (_b = this.graph) === null || _b === void 0 ? void 0 : _b.rootGraph) !== null && _c !== void 0 ? _c : app.graph;
         const nodes = [];
-        for (const node of NODE_MODE_CHANGER_SERVICE.getGraphNodes()) {
+        for (const node of NODE_MODE_CHANGER_SERVICE.getGraphNodes(root)) {
             if (node === this || controllerTypes.has(node.type))
                 continue;
-            if (!showAllGraphs && node.graph !== app.graph)
+            if (!showAllGraphs && node.graph !== root)
                 continue;
             nodes.push(node);
         }

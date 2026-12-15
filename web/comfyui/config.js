@@ -1,5 +1,4 @@
 import { createElement as $el } from "../../rgthree/common/utils_dom.js";
-import { rgthree } from "./rgthree.js";
 import { SERVICE as CONFIG_SERVICE } from "./services/config_service.js";
 export var ConfigType;
 (function (ConfigType) {
@@ -151,7 +150,7 @@ export const CONFIGURABLE = {
             options: ["IMPORTANT", "ERROR", "WARN", "INFO", "DEBUG", "DEV"],
             isDevOnly: true,
             onSave: function (value) {
-                rgthree.setLogLevel(value);
+                void import("./rgthree.js").then(({ rgthree }) => rgthree.setLogLevel(value));
             },
         },
         {

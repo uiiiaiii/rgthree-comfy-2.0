@@ -2,8 +2,7 @@ import { app } from "../../../scripts/app.js";
 import { watchGraphChanges } from "../utils_graph_change.js";
 export class BatchedGraphRefreshService {
     constructor() {
-        this.watchedGraphs = new Set();
-        this.unsubscribers = [];
+        this.graphSubscriptions = new Map();
         this.runScheduled = false;
         this.scheduleToken = 0;
         this.canvasGraphListenerAttached = false;
@@ -27,32 +26,47 @@ export class BatchedGraphRefreshService {
         this.runScheduled = false;
     }
     onGraphSwitched() { }
-    subscribeGraphChanges() {
-        var _a;
-        const addGraph = (graph) => {
-            if (!graph || this.watchedGraphs.has(graph))
-                return;
-            this.watchedGraphs.add(graph);
-            this.unsubscribers.push(watchGraphChanges(graph, () => this.scheduleRun()));
-        };
-        addGraph(app.graph);
-        const subgraphs = (_a = app.graph) === null || _a === void 0 ? void 0 : _a.subgraphs;
+    activeGraphs() {
+        const graphs = new Set();
+        const root = app.graph;
+        if (!root) {
+            return graphs;
+        }
+        graphs.add(root);
+        const subgraphs = root.subgraphs;
         if (subgraphs === null || subgraphs === void 0 ? void 0 : subgraphs.values) {
             for (const sub of subgraphs.values())
-                addGraph(sub);
+                graphs.add(sub);
+        }
+        return graphs;
+    }
+    subscribeGraphChanges() {
+        const wanted = this.activeGraphs();
+        for (const [graph, off] of [...this.graphSubscriptions]) {
+            if (wanted.has(graph))
+                continue;
+            this.graphSubscriptions.delete(graph);
+            this.disposeSubscription(off);
+        }
+        for (const graph of wanted) {
+            if (this.graphSubscriptions.has(graph))
+                continue;
+            this.graphSubscriptions.set(graph, watchGraphChanges(graph, () => this.scheduleRun()));
         }
     }
     unsubscribeGraphChanges() {
-        for (const off of this.unsubscribers) {
-            try {
-                off();
-            }
-            catch (e) {
-                console.error(e);
-            }
+        for (const off of this.graphSubscriptions.values()) {
+            this.disposeSubscription(off);
         }
-        this.unsubscribers.length = 0;
-        this.watchedGraphs.clear();
+        this.graphSubscriptions.clear();
+    }
+    disposeSubscription(off) {
+        try {
+            off();
+        }
+        catch (e) {
+            console.error(e);
+        }
     }
     attachGraphSwitchListener() {
         var _a;

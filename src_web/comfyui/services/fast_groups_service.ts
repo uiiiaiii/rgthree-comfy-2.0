@@ -26,10 +26,11 @@ class FastGroupsService extends BatchedGraphRefreshService {
   private readonly fastGroupNodes: BaseFastGroupsModeChanger[] = [];
 
   private cachedNodeBoundings: {[key: string]: Vector4} | null = null;
+  private cachedNodeBoundingsRoot: any = null;
 
   /**
-   * The graph the group caches were built from. ComfyUI swaps the graph object on a workflow
-   * switch, so a different graph means every cached list is stale.
+   * The graph the group caches were built from. ComfyUI keeps one graph object per opened
+   * workflow, so caches must follow the graph being rendered, not just the active canvas.
    */
   private groupsGraph: any = null;
 
@@ -69,9 +70,18 @@ class FastGroupsService extends BatchedGraphRefreshService {
     this.groupsSortedAlpha = [];
     this.groupsSortedPosition = [];
     this.cachedNodeBoundings = null;
+    this.cachedNodeBoundingsRoot = null;
     this.msLastUnsorted = 0;
     this.msLastAlpha = 0;
     this.msLastPosition = 0;
+  }
+
+  /** Whether the controller is still part of its graph (cleared graphs may skip onRemoved). */
+  private isAttached(node: BaseFastGroupsModeChanger): boolean {
+    const graph = node.graph as any;
+    if (!graph) return true;
+    const nodes = graph._nodes ?? graph.nodes;
+    return !Array.isArray(nodes) || nodes.includes(node);
   }
 
   protected override hasTargets() {
@@ -82,12 +92,28 @@ class FastGroupsService extends BatchedGraphRefreshService {
     if (!this.fastGroupNodes.length) {
       return;
     }
+    // Drop controllers whose graph was cleared without calling onRemoved, so they no longer take
+    // part in refreshes.
+    for (let i = this.fastGroupNodes.length - 1; i >= 0; i--) {
+      if (!this.isAttached(this.fastGroupNodes[i]!)) {
+        this.fastGroupNodes.splice(i, 1);
+      }
+    }
+    if (!this.fastGroupNodes.length) {
+      return;
+    }
     // Re-subscribe so a workflow switch (new graph object) keeps firing events.
     this.subscribeGraphChanges();
     // A `graph.change` may be the group creation itself; drop the 400ms group cache so this
     // refresh sees the new group instead of waiting for the next unrelated change.
     this.invalidateGroups();
-    for (const node of this.fastGroupNodes) {
+    // ComfyUI keeps every opened workflow's graph alive. Only refresh controllers whose own root
+    // graph is the active one; otherwise hidden controllers would rebuild rows from another
+    // workflow's groups.
+    const activeRoot = app.graph as any;
+    for (const node of [...this.fastGroupNodes]) {
+      const nodeRoot = (node.graph as any)?.rootGraph ?? activeRoot;
+      if (activeRoot && nodeRoot !== activeRoot) continue;
       node.refreshWidgets();
     }
   }
@@ -100,10 +126,11 @@ class FastGroupsService extends BatchedGraphRefreshService {
    * Returns the boundings for all nodes on the graph, then clears it after a short delay. This is
    * to increase efficiency by caching the nodes' boundings when multiple groups are on the page.
    */
-  getBoundingsForAllNodes() {
-    if (!this.cachedNodeBoundings) {
+  getBoundingsForAllNodes(root: any = app.graph) {
+    if (!this.cachedNodeBoundings || this.cachedNodeBoundingsRoot !== root) {
+      this.cachedNodeBoundingsRoot = root;
       this.cachedNodeBoundings = reduceNodesDepthFirst(
-        app.graph._nodes,
+        root._nodes ?? [],
         (node, acc) => {
           let bounds = node.getBounding();
           // If the bounds are zero'ed out, then we could be a subgraph that hasn't rendered yet and
@@ -134,7 +161,8 @@ class FastGroupsService extends BatchedGraphRefreshService {
     // If the canvas is currently being dragged (includes if a group is being dragged around) then
     // don't recompute anything.
     if (app.canvas.isDragging) return;
-    const cachedBoundings = this.getBoundingsForAllNodes();
+    const root = (group.graph as any)?.rootGraph ?? app.graph;
+    const cachedBoundings = this.getBoundingsForAllNodes(root);
     const nodes = group.graph!.nodes;
     group._children.clear();
     group.nodes.length = 0;
@@ -167,12 +195,10 @@ class FastGroupsService extends BatchedGraphRefreshService {
    * `recomputeInsideNodes` is inefficient when calling multiple groups (it iterates over all nodes
    * each time). So, we'll do our own dang thing, once.
    */
-  private getGroupsUnsorted(now: number) {
+  private getGroupsUnsorted(now: number, graph: any = app.graph) {
     const canvas = app.canvas;
-    // Always read the root graph, like the node controllers do: entering a subgraph must not hide
-    // the groups that live outside it. `showAllGraphs` decides what the rows display afterwards.
-    const graph = app.graph;
-
+    // `graph` is the controller's own workflow root, not necessarily `app.graph` while another
+    // workflow tab is active. `showAllGraphs` decides what the rows display afterwards.
     if (
       // Don't recalculate nodes if we're moving a group (added by ComfyUI in app.js)
       // TODO: This doesn't look available anymore... ?
@@ -196,9 +222,9 @@ class FastGroupsService extends BatchedGraphRefreshService {
     return this.groupsUnsorted;
   }
 
-  private getGroupsAlpha(now: number) {
+  private getGroupsAlpha(now: number, graph: any = app.graph) {
     if (!this.groupsSortedAlpha.length || now - this.msLastAlpha > this.msThreshold) {
-      this.groupsSortedAlpha = [...this.getGroupsUnsorted(now)].sort((a, b) => {
+      this.groupsSortedAlpha = [...this.getGroupsUnsorted(now, graph)].sort((a, b) => {
         return a.title.localeCompare(b.title);
       });
       this.msLastAlpha = now;
@@ -206,9 +232,9 @@ class FastGroupsService extends BatchedGraphRefreshService {
     return this.groupsSortedAlpha;
   }
 
-  private getGroupsPosition(now: number) {
+  private getGroupsPosition(now: number, graph: any = app.graph) {
     if (!this.groupsSortedPosition.length || now - this.msLastPosition > this.msThreshold) {
-      this.groupsSortedPosition = [...this.getGroupsUnsorted(now)].sort((a, b) => {
+      this.groupsSortedPosition = [...this.getGroupsUnsorted(now, graph)].sort((a, b) => {
         // Sort by y, then x, clamped to 30.
         const aY = Math.floor(a._pos[1] / 30);
         const bY = Math.floor(b._pos[1] / 30);
@@ -224,22 +250,21 @@ class FastGroupsService extends BatchedGraphRefreshService {
     return this.groupsSortedPosition;
   }
 
-  getGroups(sort?: string) {
-    // A workflow switch replaces the graph object; the caches are keyed to the old one, so drop
-    // them here even if no `litegraph:set-graph` event was observed in time.
-    const graph = app.graph;
+  getGroups(sort?: string, graph: any = app.graph) {
+    // Caches follow the graph being queried, so controllers from an inactive workflow never read
+    // another workflow's cached groups.
     if (this.groupsGraph !== graph) {
       this.groupsGraph = graph;
       this.invalidateGroups();
     }
     const now = +new Date();
     if (sort === "alphanumeric") {
-      return this.getGroupsAlpha(now);
+      return this.getGroupsAlpha(now, graph);
     }
     if (sort === "position") {
-      return this.getGroupsPosition(now);
+      return this.getGroupsPosition(now, graph);
     }
-    return this.getGroupsUnsorted(now);
+    return this.getGroupsUnsorted(now, graph);
   }
 }
 

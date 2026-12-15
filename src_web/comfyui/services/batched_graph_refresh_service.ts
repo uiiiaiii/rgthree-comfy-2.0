@@ -11,8 +11,8 @@ import {app} from "scripts/app.js";
 import {watchGraphChanges} from "../utils_graph_change.js";
 
 export abstract class BatchedGraphRefreshService {
-  private watchedGraphs = new Set<any>();
-  private unsubscribers: Array<() => void> = [];
+  /** `graph.change` subscriptions, keyed by graph so stale ones can be dropped individually. */
+  private graphSubscriptions = new Map<any, () => void>();
 
   private runScheduled = false;
   private scheduleToken = 0;
@@ -50,30 +50,55 @@ export abstract class BatchedGraphRefreshService {
   /** Called when ComfyUI swaps the graph; subclasses drop their caches here. */
   protected onGraphSwitched(): void {}
 
-  protected subscribeGraphChanges() {
-    const addGraph = (graph: any) => {
-      if (!graph || this.watchedGraphs.has(graph)) return;
-      this.watchedGraphs.add(graph);
-      this.unsubscribers.push(watchGraphChanges(graph, () => this.scheduleRun()));
-    };
-    addGraph(app.graph);
-    // Subgraphs are separate LGraph instances with their own change hook.
-    const subgraphs = (app.graph as any)?.subgraphs;
+  /** The active workflow's graphs: its root plus every subgraph (separate `LGraph` instances). */
+  private activeGraphs(): Set<any> {
+    const graphs = new Set<any>();
+    const root = app.graph as any;
+    if (!root) {
+      return graphs;
+    }
+    graphs.add(root);
+    const subgraphs = root.subgraphs;
     if (subgraphs?.values) {
-      for (const sub of subgraphs.values()) addGraph(sub);
+      for (const sub of subgraphs.values()) graphs.add(sub);
+    }
+    return graphs;
+  }
+
+  /**
+   * Subscribes to the active workflow's graphs and drops subscriptions to any other graph.
+   *
+   * ComfyUI keeps every opened workflow's graph alive, so a graph left over from a previous
+   * workflow would otherwise keep firing `scheduleRun` on every mutation, making the active
+   * controllers refresh for changes that are not theirs. Re-subscribing on a graph switch puts
+   * the active workflow back in place, so nothing is lost when switching back.
+   */
+  protected subscribeGraphChanges() {
+    const wanted = this.activeGraphs();
+    for (const [graph, off] of [...this.graphSubscriptions]) {
+      if (wanted.has(graph)) continue;
+      this.graphSubscriptions.delete(graph);
+      this.disposeSubscription(off);
+    }
+    for (const graph of wanted) {
+      if (this.graphSubscriptions.has(graph)) continue;
+      this.graphSubscriptions.set(graph, watchGraphChanges(graph, () => this.scheduleRun()));
     }
   }
 
   protected unsubscribeGraphChanges() {
-    for (const off of this.unsubscribers) {
-      try {
-        off();
-      } catch (e) {
-        console.error(e);
-      }
+    for (const off of this.graphSubscriptions.values()) {
+      this.disposeSubscription(off);
     }
-    this.unsubscribers.length = 0;
-    this.watchedGraphs.clear();
+    this.graphSubscriptions.clear();
+  }
+
+  private disposeSubscription(off: () => void) {
+    try {
+      off();
+    } catch (e) {
+      console.error(e);
+    }
   }
 
   /**

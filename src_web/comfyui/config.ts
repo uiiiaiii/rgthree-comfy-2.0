@@ -1,6 +1,10 @@
 import {app} from "scripts/app.js";
 import { createElement as $el } from "rgthree/common/utils_dom.js";
-import { LogLevel, rgthree } from "./rgthree.js";
+// Type-only import on purpose: a value import here makes `rgthree.ts` evaluate before this
+// module, which closes the cycle `rgthree.ts -> config_native.ts -> config.ts -> rgthree.ts`.
+// Whichever of the two the browser imports first then hits `CONFIGURABLE` before it is
+// initialised (TDZ) and the whole extension fails to load. Keep this erased at compile time.
+import type { LogLevel } from "./rgthree.js";
 import { SERVICE as CONFIG_SERVICE } from "./services/config_service.js";
 
 /** Types of config used as a hint for the form handling. */
@@ -178,7 +182,9 @@ export const CONFIGURABLE: { [key: string]: ConfigurationSchema[] } = {
       options: ["IMPORTANT", "ERROR", "WARN", "INFO", "DEBUG", "DEV"],
       isDevOnly: true,
       onSave: function (value: LogLevel) {
-        rgthree.setLogLevel(value);
+        // Deferred so `rgthree.ts` is not pulled in statically (see the import note above).
+        // This only runs when the user edits the setting, long after the module is evaluated.
+        void import("./rgthree.js").then(({rgthree}) => rgthree.setLogLevel(value));
       },
     },
     {

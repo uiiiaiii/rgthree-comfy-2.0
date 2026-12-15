@@ -403,12 +403,13 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
       NodeTypesString.FAST_ACTIONS_BUTTON,
     ]);
     const showAllGraphs = this.properties?.[PROPERTY_SHOW_ALL_GRAPHS] !== false;
+    const root = (this.graph as any)?.rootGraph ?? (app.graph as any);
     const nodes: LGraphNode[] = [];
     // One shared snapshot per refresh pass, so every controller filters the same list instead of
     // walking the whole graph on its own.
-    for (const node of NODE_MODE_CHANGER_SERVICE.getGraphNodes()) {
+    for (const node of NODE_MODE_CHANGER_SERVICE.getGraphNodes(root)) {
       if (node === this || controllerTypes.has(node.type)) continue;
-      if (!showAllGraphs && node.graph !== app.graph) continue;
+      if (!showAllGraphs && node.graph !== root) continue;
       nodes.push(node);
     }
     return nodes;

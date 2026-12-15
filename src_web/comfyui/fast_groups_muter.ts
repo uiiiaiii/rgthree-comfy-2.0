@@ -207,7 +207,8 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
       }
     }
 
-    let groups = [...FAST_GROUPS_SERVICE.getGroups(sort)];
+    const root = (this.graph as any)?.rootGraph ?? app.graph;
+    let groups = [...FAST_GROUPS_SERVICE.getGroups(sort, root)];
     this.watchGroupSources(groups);
     // The service returns pre-sorted groups for alphanumeric and position; only the custom
     // alphabet has to be applied here.
@@ -227,13 +228,14 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
     );
     const matchTitle = this.getPropString(PROPERTY_MATCH_TITLE, '').trim();
     const showAllGraphs = this.properties?.[PROPERTY_SHOW_ALL_GRAPHS];
+    const currentGraph = app.canvas.getCurrentGraph() ?? this.graph ?? root;
     const visibleGroups = filterByTitleAndColor(
       groups,
       matchTitle,
       filterColors,
       (group) => group.title,
       (group) => group.color,
-    ).filter((group) => showAllGraphs || group.graph === app.canvas.getCurrentGraph());
+    ).filter((group) => showAllGraphs || group.graph === currentGraph);
 
     // Go over the groups
     let index = 0;

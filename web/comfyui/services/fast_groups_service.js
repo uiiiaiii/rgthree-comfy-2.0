@@ -13,6 +13,7 @@ class FastGroupsService extends BatchedGraphRefreshService {
         this.groupsSortedPosition = [];
         this.fastGroupNodes = [];
         this.cachedNodeBoundings = null;
+        this.cachedNodeBoundingsRoot = null;
         this.groupsGraph = null;
     }
     refreshNow() {
@@ -46,29 +47,54 @@ class FastGroupsService extends BatchedGraphRefreshService {
         this.groupsSortedAlpha = [];
         this.groupsSortedPosition = [];
         this.cachedNodeBoundings = null;
+        this.cachedNodeBoundingsRoot = null;
         this.msLastUnsorted = 0;
         this.msLastAlpha = 0;
         this.msLastPosition = 0;
+    }
+    isAttached(node) {
+        var _a;
+        const graph = node.graph;
+        if (!graph)
+            return true;
+        const nodes = (_a = graph._nodes) !== null && _a !== void 0 ? _a : graph.nodes;
+        return !Array.isArray(nodes) || nodes.includes(node);
     }
     hasTargets() {
         return this.fastGroupNodes.length > 0;
     }
     run() {
+        var _a;
+        var _b;
+        if (!this.fastGroupNodes.length) {
+            return;
+        }
+        for (let i = this.fastGroupNodes.length - 1; i >= 0; i--) {
+            if (!this.isAttached(this.fastGroupNodes[i])) {
+                this.fastGroupNodes.splice(i, 1);
+            }
+        }
         if (!this.fastGroupNodes.length) {
             return;
         }
         this.subscribeGraphChanges();
         this.invalidateGroups();
-        for (const node of this.fastGroupNodes) {
+        const activeRoot = app.graph;
+        for (const node of [...this.fastGroupNodes]) {
+            const nodeRoot = (_b = (_a = node.graph) === null || _a === void 0 ? void 0 : _a.rootGraph) !== null && _b !== void 0 ? _b : activeRoot;
+            if (activeRoot && nodeRoot !== activeRoot)
+                continue;
             node.refreshWidgets();
         }
     }
     onGraphSwitched() {
         this.invalidateGroups();
     }
-    getBoundingsForAllNodes() {
-        if (!this.cachedNodeBoundings) {
-            this.cachedNodeBoundings = reduceNodesDepthFirst(app.graph._nodes, (node, acc) => {
+    getBoundingsForAllNodes(root = app.graph) {
+        var _a;
+        if (!this.cachedNodeBoundings || this.cachedNodeBoundingsRoot !== root) {
+            this.cachedNodeBoundingsRoot = root;
+            this.cachedNodeBoundings = reduceNodesDepthFirst((_a = root._nodes) !== null && _a !== void 0 ? _a : [], (node, acc) => {
                 var _a, _b;
                 let bounds = node.getBounding();
                 if (bounds[0] === 0 && bounds[1] === 0 && bounds[2] === 0 && bounds[3] === 0) {
@@ -87,9 +113,12 @@ class FastGroupsService extends BatchedGraphRefreshService {
         return this.cachedNodeBoundings;
     }
     recomputeInsideNodesForGroup(group) {
+        var _a;
+        var _b;
         if (app.canvas.isDragging)
             return;
-        const cachedBoundings = this.getBoundingsForAllNodes();
+        const root = (_b = (_a = group.graph) === null || _a === void 0 ? void 0 : _a.rootGraph) !== null && _b !== void 0 ? _b : app.graph;
+        const cachedBoundings = this.getBoundingsForAllNodes(root);
         const nodes = group.graph.nodes;
         group._children.clear();
         group.nodes.length = 0;
@@ -109,11 +138,10 @@ class FastGroupsService extends BatchedGraphRefreshService {
             }
         }
     }
-    getGroupsUnsorted(now) {
+    getGroupsUnsorted(now, graph = app.graph) {
         var _a;
         var _b, _c;
         const canvas = app.canvas;
-        const graph = app.graph;
         if (!canvas.selected_group_moving &&
             (!this.groupsUnsorted.length || now - this.msLastUnsorted > this.msThreshold)) {
             this.groupsUnsorted = [...((_b = graph._groups) !== null && _b !== void 0 ? _b : [])];
@@ -131,18 +159,18 @@ class FastGroupsService extends BatchedGraphRefreshService {
         }
         return this.groupsUnsorted;
     }
-    getGroupsAlpha(now) {
+    getGroupsAlpha(now, graph = app.graph) {
         if (!this.groupsSortedAlpha.length || now - this.msLastAlpha > this.msThreshold) {
-            this.groupsSortedAlpha = [...this.getGroupsUnsorted(now)].sort((a, b) => {
+            this.groupsSortedAlpha = [...this.getGroupsUnsorted(now, graph)].sort((a, b) => {
                 return a.title.localeCompare(b.title);
             });
             this.msLastAlpha = now;
         }
         return this.groupsSortedAlpha;
     }
-    getGroupsPosition(now) {
+    getGroupsPosition(now, graph = app.graph) {
         if (!this.groupsSortedPosition.length || now - this.msLastPosition > this.msThreshold) {
-            this.groupsSortedPosition = [...this.getGroupsUnsorted(now)].sort((a, b) => {
+            this.groupsSortedPosition = [...this.getGroupsUnsorted(now, graph)].sort((a, b) => {
                 const aY = Math.floor(a._pos[1] / 30);
                 const bY = Math.floor(b._pos[1] / 30);
                 if (aY == bY) {
@@ -156,20 +184,19 @@ class FastGroupsService extends BatchedGraphRefreshService {
         }
         return this.groupsSortedPosition;
     }
-    getGroups(sort) {
-        const graph = app.graph;
+    getGroups(sort, graph = app.graph) {
         if (this.groupsGraph !== graph) {
             this.groupsGraph = graph;
             this.invalidateGroups();
         }
         const now = +new Date();
         if (sort === "alphanumeric") {
-            return this.getGroupsAlpha(now);
+            return this.getGroupsAlpha(now, graph);
         }
         if (sort === "position") {
-            return this.getGroupsPosition(now);
+            return this.getGroupsPosition(now, graph);
         }
-        return this.getGroupsUnsorted(now);
+        return this.getGroupsUnsorted(now, graph);
     }
 }
 export const SERVICE = new FastGroupsService();
