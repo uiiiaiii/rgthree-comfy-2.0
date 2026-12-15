@@ -27,11 +27,17 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
     scheduleStabilizeWidgets(ms = 100) {
         if (!this.schedulePromise) {
             this.schedulePromise = new Promise((resolve) => {
-                setTimeout(() => {
+                const run = () => {
                     this.schedulePromise = null;
                     this.doStablization();
                     resolve();
-                }, ms);
+                };
+                if (ms <= 0) {
+                    queueMicrotask(run);
+                }
+                else {
+                    setTimeout(run, ms);
+                }
             });
         }
         return this.schedulePromise;
@@ -72,6 +78,9 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
             }
         }
         return changed;
+    }
+    stabilizeNow() {
+        this.doStablization();
     }
     doStablization() {
         if (!this.graph) {

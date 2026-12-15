@@ -1,6 +1,7 @@
 import { applyToggleRestriction } from "./mode_changer_shared.js";
 import { isDrivenByExternalLink, changeModeOfNodes } from "./utils.js";
 import { scheduleNavButton } from "./nav_button.js";
+import { scheduleControllerSync } from "./controller_sync.js";
 import { watchNodeMode } from "./mode_watch.js";
 export function jumpToNode(controller, node) {
     var _a, _b, _c;
@@ -91,6 +92,7 @@ export function createNodeModeToggleRowWidget(targetNode, controller, nodeKey) {
             widget.value = shouldBeOn;
         }
         (_a = controller.syncPromotedWidgetsFromSource) === null || _a === void 0 ? void 0 : _a.call(controller, widget);
+        scheduleControllerSync(controller);
     });
     const previousOnRemove = widget.onRemove;
     widget.onRemove = () => {

@@ -13,9 +13,11 @@ import {rgthree} from "./rgthree.js";
 import {NodeTypesString} from "./constants.js";
 import {SERVICE as FAST_GROUPS_SERVICE} from "./services/fast_groups_service.js";
 import { changeModeOfNodes, getGroupNodes, isDrivenByExternalLink } from "./utils.js";
-import {syncNavArrows} from "./nav_support.js";
 import {hitTestRowArrow, installRowArrowOverlay, isOnNavArrow} from "./node_mode_toggle_row.js";
 import {scheduleNavButton} from "./nav_button.js";
+import {scheduleControllerSync} from "./controller_sync.js";
+import {watchObjectProperty} from "./source_watch.js";
+import {MATCH_COLORS, SORT_VALUES, TOGGLE_RESTRICTIONS} from "./node_properties.js";
 import {watchNodeMode} from "./mode_watch.js";
 import {SubgraphPromotionBridge} from "./subgraph_promoted_controls.js";
 import {
@@ -55,6 +57,9 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
 
   protected helpActions = "mute and unmute";
 
+  /** Groups whose color/title changes should rebuild the filtered rows. */
+  private groupSourceWatchers = new Map<LGraphGroup, () => void>();
+
   private readonly subgraphBridge = new SubgraphPromotionBridge(
     this,
     (widget) => !!widget?.fastGroupKey,
@@ -62,7 +67,7 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
 
   static "@matchColors" = {
     type: "combo",
-    values: ["red", "brown", "green", "blue", "pale_blue", "cyan", "purple", "yellow", "black"],
+    values: MATCH_COLORS,
     // ComfyUI's combo widget supports multi-select; the value stays a string so
     // existing workflows (comma-separated hex or names) keep working.
     multi_select: true,
@@ -72,7 +77,7 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
   static "@showAllGraphs" = {type: "boolean"};
   static "@sort" = {
     type: "combo",
-    values: ["position", "alphanumeric", "custom alphabet"],
+    values: SORT_VALUES,
   };
   static "@customSortAlphabet" = {type: "string"};
 
@@ -89,13 +94,13 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
 
   static "@toggleRestriction" = {
     type: "combo",
-    values: ["default", "max one", "always one"],
+    values: TOGGLE_RESTRICTIONS,
   };
 
   constructor(title = FastGroupsMuter.title) {
     super(title);
     this.installArrowOverlay();
-    this.properties[PROPERTY_MATCH_COLORS] = "";
+    this.properties[PROPERTY_MATCH_COLORS] = "none";
     this.properties[PROPERTY_MATCH_TITLE] = "";
     this.properties[PROPERTY_SHOW_NAV] = true;
     this.properties[PROPERTY_SHOW_ALL_GRAPHS] = true;
@@ -133,6 +138,12 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
 
   override configure(info: any): void {
     super.configure(info);
+    // Normalize older "no filter" spellings (`""`, `None`) to the explicit `none` value so both
+    // the classic properties panel and the Nodes 2.0 dialog show a single option.
+    const colors = String(this.properties?.[PROPERTY_MATCH_COLORS] ?? "").trim();
+    if (!colors || colors.toLowerCase() === "none") {
+      this.properties[PROPERTY_MATCH_COLORS] = "none";
+    }
     // Same reasoning as the per-node controller: build before first paint, and again in a
     // microtask so groups added later in the same synchronous load are picked up too.
     this.refreshWidgets();
@@ -145,8 +156,41 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
   }
 
   override onRemoved(): void {
+    for (const unwatch of this.groupSourceWatchers.values()) {
+      unwatch();
+    }
+    this.groupSourceWatchers.clear();
     this.subgraphBridge.dispose();
     FAST_GROUPS_SERVICE.removeFastGroupNode(this);
+  }
+
+  /**
+   * Watches every group the filters read, including ones currently filtered out, so a color or
+   * title change brings a row back (or removes it) without waiting for another interaction.
+   */
+  private watchGroupSources(groups: LGraphGroup[]) {
+    const keep = new Set(groups);
+    for (const [group, unwatch] of this.groupSourceWatchers) {
+      if (!keep.has(group)) {
+        unwatch();
+        this.groupSourceWatchers.delete(group);
+      }
+    }
+    for (const group of groups) {
+      if (this.groupSourceWatchers.has(group)) {
+        continue;
+      }
+      const unwatchColor = watchObjectProperty(group, "color", () => {
+        FAST_GROUPS_SERVICE.refreshNow();
+      });
+      const unwatchTitle = watchObjectProperty(group, "title", () => {
+        FAST_GROUPS_SERVICE.refreshNow();
+      });
+      this.groupSourceWatchers.set(group, () => {
+        unwatchColor();
+        unwatchTitle();
+      });
+    }
   }
 
   refreshWidgets() {
@@ -164,6 +208,7 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
     }
 
     let groups = [...FAST_GROUPS_SERVICE.getGroups(sort)];
+    this.watchGroupSources(groups);
     // The service returns pre-sorted groups for alphanumeric and position; only the custom
     // alphabet has to be applied here.
     if (sort === "custom alphabet") {
@@ -256,7 +301,7 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
 
     // Re-apply the Nodes 2.0 arrows; the classic canvas draws its own.
     this.subgraphBridge.bindRows();
-    syncNavArrows(this, !!this.properties?.[PROPERTY_SHOW_NAV]);
+    scheduleControllerSync(this);
   }
 
   /**
@@ -570,6 +615,7 @@ function createFastGroupsToggleRowWidget(
     // A member was muted/bypassed/restored outside this row; mirror the aggregate onto any
     // promoted host so the subgraph node and IO panel do not keep a stale switch.
     node.syncPromotedWidgetsFromSource?.(widget);
+    scheduleControllerSync(node);
   };
   const unwatchMembers: Array<() => void> = [];
   widget.watchGroupMembers = () => {

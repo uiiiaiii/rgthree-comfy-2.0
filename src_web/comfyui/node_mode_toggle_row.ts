@@ -2,6 +2,7 @@ import type {LGraphNode} from "@comfyorg/frontend";
 import {applyToggleRestriction} from "./mode_changer_shared.js";
 import {isDrivenByExternalLink, changeModeOfNodes} from "./utils.js";
 import {scheduleNavButton} from "./nav_button.js";
+import {scheduleControllerSync} from "./controller_sync.js";
 import {watchNodeMode} from "./mode_watch.js";
 
 /** A controller row: one ComfyUI toggle widget paired with a BOOLEAN input slot. */
@@ -230,6 +231,7 @@ export function createNodeModeToggleRowWidget(
       widget.value = shouldBeOn;
     }
     controller.syncPromotedWidgetsFromSource?.(widget);
+    scheduleControllerSync(controller);
   });
   const previousOnRemove = widget.onRemove;
   widget.onRemove = () => {

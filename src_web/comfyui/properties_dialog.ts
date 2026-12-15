@@ -46,7 +46,14 @@ function buildControl(
     // A stored value that is not in the list (hand-edited workflow, renamed option) is kept
     // as an extra entry, so opening and confirming cannot silently rewrite it.
     const options = values.slice();
-    const currentText = toInputValue(current);
+    const rawText = toInputValue(current).trim();
+    // `matchColors` carries an explicit `none` entry. Older builds stored `None`/`none`/"" for
+    // "no colour filter", so route all three to that single option instead of adding another.
+    const hasNoneOption = values.includes("none");
+    const currentText =
+      hasNoneOption && (rawText === "" || rawText.toLowerCase() === "none")
+        ? "none"
+        : rawText;
     if (currentText !== "" && !options.includes(currentText)) {
       options.push(currentText);
     }

@@ -1,4 +1,5 @@
-const MATCH_COLORS = [
+export const MATCH_COLORS = [
+    "none",
     "red",
     "brown",
     "green",
@@ -9,8 +10,8 @@ const MATCH_COLORS = [
     "yellow",
     "black",
 ];
-const SORT_VALUES = ["position", "alphanumeric", "custom alphabet"];
-const TOGGLE_RESTRICTIONS = ["default", "max one", "always one"];
+export const SORT_VALUES = ["position", "alphanumeric", "custom alphabet"];
+export const TOGGLE_RESTRICTIONS = ["default", "max one", "always one"];
 const CONTROLLER_PROPERTIES = [
     {
         name: "matchTitle",
@@ -23,7 +24,7 @@ const CONTROLLER_PROPERTIES = [
         label: "matchColors",
         type: "combo",
         values: MATCH_COLORS,
-        hint: "One colour. Empty means no colour filter.",
+        hint: "One colour. none means no colour filter.",
     },
     { name: "showNav", label: "showNav", type: "boolean" },
     { name: "showAllGraphs", label: "showAllGraphs", type: "boolean" },

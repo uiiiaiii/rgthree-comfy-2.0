@@ -8,7 +8,9 @@ import {
   hitTestRowArrow,
   installRowArrowOverlay,
 } from "./node_mode_toggle_row.js";
-import {syncNavArrows} from "./nav_support.js";
+import {scheduleControllerSync} from "./controller_sync.js";
+import {watchObjectProperty} from "./source_watch.js";
+import {MATCH_COLORS, SORT_VALUES, TOGGLE_RESTRICTIONS} from "./node_properties.js";
 import {
   PROPERTY_MATCH_COLORS,
   PROPERTY_MATCH_TITLE,
@@ -31,7 +33,7 @@ import {
 import {NodeTypesString} from "./constants.js";
 import {SubgraphPromotionBridge} from "./subgraph_promoted_controls.js";
 import {rgthree} from "./rgthree.js";
-import {watchGraphChanges} from "./utils_graph_change.js";
+import {SERVICE as NODE_MODE_CHANGER_SERVICE} from "./services/node_mode_changer_service.js";
 import {wait} from "rgthree/common/shared_utils.js";
 import {showWarning} from "rgthree/common/toast.js";
 
@@ -50,6 +52,9 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
 
   readonly modeOn: number = -1;
   readonly modeOff: number = -1;
+
+  /** Filter sources (color/title) currently observed; rebuilt on each stabilization. */
+  private sourceWatchers = new Map<LGraphNode, () => void>();
 
   /**
    * Rows ticked "yes". The controller behaves like a one-of-N switch: when more
@@ -221,7 +226,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
 
   static "@matchColors" = {
     type: "combo",
-    values: ["red", "brown", "green", "blue", "pale_blue", "cyan", "purple", "yellow", "black"],
+    values: MATCH_COLORS,
     // ComfyUI's combo widget supports multi-select; the value stays a string so
     // existing workflows (comma-separated hex or names) keep working.
     multi_select: true,
@@ -229,11 +234,11 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
   static "@matchTitle" = {type: "string"};
   static "@showNav" = {type: "boolean"};
   static "@showAllGraphs" = {type: "boolean"};
-  static "@sort" = {type: "combo", values: ["position", "alphanumeric", "custom alphabet"]};
+  static "@sort" = {type: "combo", values: SORT_VALUES};
   static "@customSortAlphabet" = {type: "string"};
   static "@toggleRestriction" = {
     type: "combo",
-    values: ["default", "max one", "always one"],
+    values: TOGGLE_RESTRICTIONS,
   };
 
   private pendingToggleValues: boolean[] | null = null;
@@ -243,7 +248,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
   constructor(title?: string) {
     super(title);
     this.installArrowOverlay();
-    this.properties[PROPERTY_MATCH_COLORS] = "";
+    this.properties[PROPERTY_MATCH_COLORS] = "none";
     this.properties[PROPERTY_MATCH_TITLE] = "";
     this.properties[PROPERTY_SHOW_NAV] = true;
     this.properties[PROPERTY_SHOW_ALL_GRAPHS] = true;
@@ -262,25 +267,6 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     this.hookPromptEvents();
     this.hookPropertyChanges();
     return super.onConstructed();
-  }
-
-  /**
-   * Refresh when the graph changes. `graph.change` covers node adds/removes,
-   * links, moves and edits, so a newly added node that matches this controller's
-   * filter appears without polling. Debounced to coalesce bursts.
-   */
-  private hookGraphChanges(graph: any = this.graph ?? app.graph) {
-    const previousOff = (this as any).__rgthreeGraphOff;
-    if (previousOff) previousOff();
-    (this as any).__rgthreeGraphOff = null;
-    if (!graph) return;
-    (this as any).__rgthreeGraphOff = watchGraphChanges(graph, () => {
-      if ((this as any).__rgthreeGraphTimer) return;
-      (this as any).__rgthreeGraphTimer = setTimeout(() => {
-        (this as any).__rgthreeGraphTimer = null;
-        this.scheduleStabilizeWidgets(0);
-      }, 30);
-    });
   }
 
   /**
@@ -304,7 +290,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         if (name === PROPERTY_TOGGLE_RESTRICTION) {
           this.enforceToggleRestriction();
         }
-        this.scheduleStabilizeWidgets(0);
+        NODE_MODE_CHANGER_SERVICE.scheduleRun();
       },
     );
   }
@@ -363,16 +349,16 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
   }
 
   override onRemoved(): void {
+    NODE_MODE_CHANGER_SERVICE.remove(this);
     this.subgraphBridge.dispose();
+    for (const unwatch of this.sourceWatchers.values()) {
+      unwatch();
+    }
+    this.sourceWatchers.clear();
     const begin = (this as any).__rgthreeOnGraphToPrompt;
     const end = (this as any).__rgthreeOnGraphToPromptEnd;
     if (begin) rgthree.removeEventListener("graph-to-prompt", begin);
     if (end) rgthree.removeEventListener("graph-to-prompt-end", end);
-    const off = (this as any).__rgthreeGraphOff;
-    if (off) off();
-    (this as any).__rgthreeGraphOff = null;
-    clearTimeout((this as any).__rgthreeGraphTimer);
-    (this as any).__rgthreeGraphTimer = null;
     this.endPromptRedirect();
     super.onRemoved?.();
   }
@@ -402,15 +388,10 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
 
   override onAdded(graph: any): void {
     super.onAdded?.(graph);
-    this.hookGraphChanges(graph);
+    // The service watches graph changes and schedules the catch-up pass; rows are already built
+    // synchronously in `configure`, so a newly added controller refreshes in the same frame.
+    NODE_MODE_CHANGER_SERVICE.add(this);
     this.subgraphBridge.hook(graph);
-    // Unlike the connection-only version, keep refreshing so automatic matching
-    // also reacts to nodes added/removed while the controller stays unlinked.
-    //
-    // No delay: rows are already built synchronously in `configure`, so this is only the catch-up
-    // pass for a node added to a live graph. The old 100 ms wait dates from when rows were custom
-    // DOM and needed the layout to settle first.
-    this.scheduleStabilizeWidgets(0);
   }
 
   private collectAutomaticNodes() {
@@ -421,16 +402,14 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
       NodeTypesString.FAST_GROUPS_BYPASSER,
       NodeTypesString.FAST_ACTIONS_BUTTON,
     ]);
-    const graphs = [app.graph];
-    if (this.properties?.[PROPERTY_SHOW_ALL_GRAPHS] !== false && app.graph.subgraphs?.values) {
-      for (const subgraph of app.graph.subgraphs.values()) graphs.push(subgraph);
-    }
+    const showAllGraphs = this.properties?.[PROPERTY_SHOW_ALL_GRAPHS] !== false;
     const nodes: LGraphNode[] = [];
-    for (const graph of graphs) {
-      for (const node of graph._nodes) {
-        if (node === this || controllerTypes.has(node.type)) continue;
-        nodes.push(node);
-      }
+    // One shared snapshot per refresh pass, so every controller filters the same list instead of
+    // walking the whole graph on its own.
+    for (const node of NODE_MODE_CHANGER_SERVICE.getGraphNodes()) {
+      if (node === this || controllerTypes.has(node.type)) continue;
+      if (!showAllGraphs && node.graph !== app.graph) continue;
+      nodes.push(node);
     }
     return nodes;
   }
@@ -440,7 +419,9 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     // by default would create a huge number of rows.
     const title = String(this.properties?.[PROPERTY_MATCH_TITLE] ?? "").trim();
     const colors = String(this.properties?.[PROPERTY_MATCH_COLORS] ?? "").trim();
-    return Boolean(title || colors);
+    // `none` is the stored form of "no colour filter", so it must not count as a condition; the
+    // explicit `none` entry in the combo relies on this to keep the default row list empty.
+    return Boolean(title || normalizeColorList(colors).length);
   }
 
   private getTargetNodes(linkedNodes: LGraphNode[]) {
@@ -453,6 +434,12 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
 
   override configure(info: any): void {
     super.configure(info);
+    // Normalize older "no filter" spellings (`""`, `None`) to the explicit `none` value so both
+    // the classic properties panel and the Nodes 2.0 dialog show a single option.
+    const colors = String(this.properties?.[PROPERTY_MATCH_COLORS] ?? "").trim();
+    if (!colors || colors.toLowerCase() === "none") {
+      this.properties[PROPERTY_MATCH_COLORS] = "none";
+    }
     // Widgets are created after links are restored, so retain the original boolean
     // values until the first stabilization pass.
     this.pendingToggleValues = Array.isArray(info?.widgets_values)
@@ -502,7 +489,46 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     );
   }
 
+  /**
+   * Observes the nodes the filters read, not just the ones that survived them.
+   *
+   * A node hidden by `matchColors`/`matchTitle` has no row, so watching rows would never notice
+   * its color/title changing back into range. Watching the candidate list lets the next
+   * stabilization rebuild the rows.
+   */
+  private watchFilterSources(nodes: LGraphNode[]) {
+    const keep = new Set(nodes);
+    for (const [node, unwatch] of this.sourceWatchers) {
+      if (!keep.has(node)) {
+        unwatch();
+        this.sourceWatchers.delete(node);
+      }
+    }
+    for (const node of nodes) {
+      if (this.sourceWatchers.has(node)) {
+        continue;
+      }
+      const unwatchColor = watchObjectProperty(node, "color", () => {
+        NODE_MODE_CHANGER_SERVICE.scheduleRun();
+      });
+      const unwatchTitle = watchObjectProperty(node, "title", () => {
+        NODE_MODE_CHANGER_SERVICE.scheduleRun();
+      });
+      this.sourceWatchers.set(node, () => {
+        unwatchColor();
+        unwatchTitle();
+      });
+    }
+  }
+
   override handleLinkedNodesStabilization(linkedNodes: LGraphNode[]) {
+    const candidates = linkedNodes.length
+      ? linkedNodes
+      : this.hasMatchCondition()
+        ? this.collectAutomaticNodes()
+        : [];
+    this.watchFilterSources(candidates);
+
     let changed = false;
     const nodes = this.getTargetNodes(linkedNodes);
 
@@ -577,7 +603,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     // loaded workflows reach their hosts without waiting for another interaction.
     this.subgraphBridge.bindRows();
     // Re-apply the Nodes 2.0 arrows; the classic canvas draws its own.
-    syncNavArrows(this, !!this.properties?.[PROPERTY_SHOW_NAV]);
+    scheduleControllerSync(this);
     return changed;
   }
 

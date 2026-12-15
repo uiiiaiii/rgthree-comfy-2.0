@@ -71,15 +71,24 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
 
   /**
    * Schedules a promise to run a stabilization, debouncing duplicate requests.
+   *
+   * A `0` (or negative) delay runs before the browser paints the next frame, which is what the
+   * Fast Groups controllers already do for their own refreshes; keeping both controllers on the
+   * same microtask timing makes a graph change show up in the same visual frame.
    */
   scheduleStabilizeWidgets(ms = 100) {
     if (!this.schedulePromise) {
       this.schedulePromise = new Promise((resolve) => {
-        setTimeout(() => {
+        const run = () => {
           this.schedulePromise = null;
           this.doStablization();
           resolve();
-        }, ms);
+        };
+        if (ms <= 0) {
+          queueMicrotask(run);
+        } else {
+          setTimeout(run, ms);
+        }
       });
     }
     return this.schedulePromise;
@@ -141,6 +150,15 @@ export class BaseAnyInputConnectedNode extends RgthreeBaseVirtualNode {
       }
     }
     return changed;
+  }
+
+  /**
+   * Runs a stabilisation immediately. The batched controller service calls this for every
+   * registered controller in one pass; `scheduleStabilizeWidgets` remains for instance-level
+   * events that still want their own debounce.
+   */
+  stabilizeNow() {
+    this.doStablization();
   }
 
   /**

@@ -172,6 +172,12 @@ git clone https://github.com/uiiiaiii/rgthree-comfy-2.0.git
 
 # 🗓️ 版本说明
 
+## 2.0.4
+
+- 修复控制器显示问题
+- 修复切换工作流后，分组开关列表仍沿用旧缓存
+- 修复「匹配颜色」下拉框不出现 `none` 选项
+
 ## 2.0.3
 
 - **禁用节点 / 忽略节点（Fast Muter / Fast Bypasser）、禁用框 / 忽略多框（Fast Groups Muter / Fast Groups Bypasser）**：增加子图（Subgraph）支持，开关可接入子图输入并在子图节点上操作

@@ -3,9 +3,11 @@ import { RgthreeBaseVirtualNode } from "./base_node.js";
 import { NodeTypesString } from "./constants.js";
 import { SERVICE as FAST_GROUPS_SERVICE } from "./services/fast_groups_service.js";
 import { changeModeOfNodes, getGroupNodes, isDrivenByExternalLink } from "./utils.js";
-import { syncNavArrows } from "./nav_support.js";
 import { hitTestRowArrow, installRowArrowOverlay, isOnNavArrow } from "./node_mode_toggle_row.js";
 import { scheduleNavButton } from "./nav_button.js";
+import { scheduleControllerSync } from "./controller_sync.js";
+import { watchObjectProperty } from "./source_watch.js";
+import { MATCH_COLORS, SORT_VALUES, TOGGLE_RESTRICTIONS } from "./node_properties.js";
 import { watchNodeMode } from "./mode_watch.js";
 import { SubgraphPromotionBridge } from "./subgraph_promoted_controls.js";
 import { PROPERTY_MATCH_COLORS, PROPERTY_MATCH_TITLE, PROPERTY_SHOW_ALL_GRAPHS, PROPERTY_SHOW_NAV, PROPERTY_SORT, PROPERTY_SORT_CUSTOM_ALPHA, PROPERTY_TOGGLE_RESTRICTION as PROPERTY_RESTRICTION, applyToggleRestriction, filterByTitleAndColor, hookControllerProperties, normalizeColorList, sortByProperty, } from "./mode_changer_shared.js";
@@ -22,9 +24,10 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
         this.modeOff = LiteGraph.NEVER;
         this.serialize_widgets = false;
         this.helpActions = "mute and unmute";
+        this.groupSourceWatchers = new Map();
         this.subgraphBridge = new SubgraphPromotionBridge(this, (widget) => !!(widget === null || widget === void 0 ? void 0 : widget.fastGroupKey));
         this.installArrowOverlay();
-        this.properties[PROPERTY_MATCH_COLORS] = "";
+        this.properties[PROPERTY_MATCH_COLORS] = "none";
         this.properties[PROPERTY_MATCH_TITLE] = "";
         this.properties[PROPERTY_SHOW_NAV] = true;
         this.properties[PROPERTY_SHOW_ALL_GRAPHS] = true;
@@ -49,7 +52,13 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
         ]), () => FAST_GROUPS_SERVICE.refreshNow());
     }
     configure(info) {
+        var _a;
+        var _b;
         super.configure(info);
+        const colors = String((_b = (_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_MATCH_COLORS]) !== null && _b !== void 0 ? _b : "").trim();
+        if (!colors || colors.toLowerCase() === "none") {
+            this.properties[PROPERTY_MATCH_COLORS] = "none";
+        }
         this.refreshWidgets();
         queueMicrotask(() => this.refreshWidgets());
     }
@@ -58,12 +67,40 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
         this.subgraphBridge.hook(graph);
     }
     onRemoved() {
+        for (const unwatch of this.groupSourceWatchers.values()) {
+            unwatch();
+        }
+        this.groupSourceWatchers.clear();
         this.subgraphBridge.dispose();
         FAST_GROUPS_SERVICE.removeFastGroupNode(this);
     }
+    watchGroupSources(groups) {
+        const keep = new Set(groups);
+        for (const [group, unwatch] of this.groupSourceWatchers) {
+            if (!keep.has(group)) {
+                unwatch();
+                this.groupSourceWatchers.delete(group);
+            }
+        }
+        for (const group of groups) {
+            if (this.groupSourceWatchers.has(group)) {
+                continue;
+            }
+            const unwatchColor = watchObjectProperty(group, "color", () => {
+                FAST_GROUPS_SERVICE.refreshNow();
+            });
+            const unwatchTitle = watchObjectProperty(group, "title", () => {
+                FAST_GROUPS_SERVICE.refreshNow();
+            });
+            this.groupSourceWatchers.set(group, () => {
+                unwatchColor();
+                unwatchTitle();
+            });
+        }
+    }
     refreshWidgets() {
-        var _a, _b, _c, _d;
-        var _e, _f;
+        var _a, _b, _c;
+        var _d, _e;
         let sort = this.getPropString(PROPERTY_SORT, '') || "position";
         let customAlpha = "";
         if (sort === "custom alphabet") {
@@ -77,10 +114,11 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
             }
         }
         let groups = [...FAST_GROUPS_SERVICE.getGroups(sort)];
+        this.watchGroupSources(groups);
         if (sort === "custom alphabet") {
             groups = sortByProperty(groups, sort, customAlpha, (group) => group.title, (group) => group._pos);
         }
-        const filterColors = normalizeColorList((_e = (_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_MATCH_COLORS]) !== null && _e !== void 0 ? _e : "", (color) => { var _a; return (_a = LGraphCanvas.node_colors[color]) === null || _a === void 0 ? void 0 : _a.groupcolor; });
+        const filterColors = normalizeColorList((_d = (_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_MATCH_COLORS]) !== null && _d !== void 0 ? _d : "", (color) => { var _a; return (_a = LGraphCanvas.node_colors[color]) === null || _a === void 0 ? void 0 : _a.groupcolor; });
         const matchTitle = this.getPropString(PROPERTY_MATCH_TITLE, '').trim();
         const showAllGraphs = (_b = this.properties) === null || _b === void 0 ? void 0 : _b[PROPERTY_SHOW_ALL_GRAPHS];
         const visibleGroups = filterByTitleAndColor(groups, matchTitle, filterColors, (group) => group.title, (group) => group.color).filter((group) => showAllGraphs || group.graph === app.canvas.getCurrentGraph());
@@ -124,14 +162,14 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
         if (this.inputs) {
             for (let i = this.inputs.length - 1; i >= 0; i--) {
                 const input = this.inputs[i];
-                const isRowSlot = ((_f = this.widgets) !== null && _f !== void 0 ? _f : []).some((w) => w.inputSlot === input);
+                const isRowSlot = ((_e = this.widgets) !== null && _e !== void 0 ? _e : []).some((w) => w.inputSlot === input);
                 if (!isRowSlot && input.type === "BOOLEAN") {
                     this.removeInput(i);
                 }
             }
         }
         this.subgraphBridge.bindRows();
-        syncNavArrows(this, !!((_d = this.properties) === null || _d === void 0 ? void 0 : _d[PROPERTY_SHOW_NAV]));
+        scheduleControllerSync(this);
     }
     syncPromotedWidgetsFromSource(sourceWidget) {
         this.subgraphBridge.syncFromRow(sourceWidget);
@@ -248,7 +286,7 @@ BaseFastGroupsModeChanger.title = NodeTypesString.FAST_GROUPS_MUTER;
 BaseFastGroupsModeChanger.exposedActions = ["Mute all", "Enable all", "Toggle all"];
 BaseFastGroupsModeChanger["@matchColors"] = {
     type: "combo",
-    values: ["red", "brown", "green", "blue", "pale_blue", "cyan", "purple", "yellow", "black"],
+    values: MATCH_COLORS,
     multi_select: true,
 };
 BaseFastGroupsModeChanger["@matchTitle"] = { type: "string" };
@@ -256,12 +294,12 @@ BaseFastGroupsModeChanger["@showNav"] = { type: "boolean" };
 BaseFastGroupsModeChanger["@showAllGraphs"] = { type: "boolean" };
 BaseFastGroupsModeChanger["@sort"] = {
     type: "combo",
-    values: ["position", "alphanumeric", "custom alphabet"],
+    values: SORT_VALUES,
 };
 BaseFastGroupsModeChanger["@customSortAlphabet"] = { type: "string" };
 BaseFastGroupsModeChanger["@toggleRestriction"] = {
     type: "combo",
-    values: ["default", "max one", "always one"],
+    values: TOGGLE_RESTRICTIONS,
 };
 export class FastGroupsMuter extends BaseFastGroupsModeChanger {
     constructor(title = FastGroupsMuter.title) {
@@ -336,6 +374,7 @@ function createFastGroupsToggleRowWidget(group, node, fastGroupKey) {
         }
         widget.value = active;
         (_a = node.syncPromotedWidgetsFromSource) === null || _a === void 0 ? void 0 : _a.call(node, widget);
+        scheduleControllerSync(node);
     };
     const unwatchMembers = [];
     widget.watchGroupMembers = () => {

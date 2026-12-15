@@ -1,8 +1,9 @@
 import { app } from "../../../scripts/app.js";
 import { getGraphDependantNodeKey, getGroupNodes, reduceNodesDepthFirst } from "../utils.js";
-import { watchGraphChanges } from "../utils_graph_change.js";
-class FastGroupsService {
+import { BatchedGraphRefreshService } from "./batched_graph_refresh_service.js";
+class FastGroupsService extends BatchedGraphRefreshService {
     constructor() {
+        super(...arguments);
         this.msThreshold = 400;
         this.msLastUnsorted = 0;
         this.msLastAlpha = 0;
@@ -11,26 +12,21 @@ class FastGroupsService {
         this.groupsSortedAlpha = [];
         this.groupsSortedPosition = [];
         this.fastGroupNodes = [];
-        this.runScheduledForMs = null;
-        this.runScheduleTimeout = null;
-        this.runScheduleAnimation = null;
         this.cachedNodeBoundings = null;
-        this.watchedGraphs = new Set();
-        this.unsubscribers = [];
+        this.groupsGraph = null;
     }
     refreshNow() {
         if (!this.fastGroupNodes.length)
             return;
         this.invalidateGroups();
-        for (const node of this.fastGroupNodes) {
-            node.refreshWidgets();
-        }
+        this.scheduleRun();
     }
     addFastGroupNode(node) {
         this.fastGroupNodes.push(node);
         this.invalidateGroups();
+        this.attachGraphSwitchListener();
         this.subscribeGraphChanges();
-        this.scheduleRun(32);
+        this.scheduleRun();
     }
     removeFastGroupNode(node) {
         var _a;
@@ -43,36 +39,7 @@ class FastGroupsService {
             this.unsubscribeGraphChanges();
         }
         this.invalidateGroups();
-        this.scheduleRun(32);
-    }
-    subscribeGraphChanges() {
-        var _a;
-        if (this.unsubscribers.length)
-            return;
-        const addGraph = (graph) => {
-            if (!graph || this.watchedGraphs.has(graph))
-                return;
-            this.watchedGraphs.add(graph);
-            this.unsubscribers.push(watchGraphChanges(graph, () => this.scheduleRun(30)));
-        };
-        addGraph(app.graph);
-        const subgraphs = (_a = app.graph) === null || _a === void 0 ? void 0 : _a.subgraphs;
-        if (subgraphs === null || subgraphs === void 0 ? void 0 : subgraphs.values) {
-            for (const sub of subgraphs.values())
-                addGraph(sub);
-        }
-    }
-    unsubscribeGraphChanges() {
-        for (const off of this.unsubscribers) {
-            try {
-                off();
-            }
-            catch (e) {
-                console.error(e);
-            }
-        }
-        this.unsubscribers.length = 0;
-        this.watchedGraphs.clear();
+        this.scheduleRun();
     }
     invalidateGroups() {
         this.groupsUnsorted = [];
@@ -83,34 +50,21 @@ class FastGroupsService {
         this.msLastAlpha = 0;
         this.msLastPosition = 0;
     }
+    hasTargets() {
+        return this.fastGroupNodes.length > 0;
+    }
     run() {
-        if (!this.runScheduledForMs) {
+        if (!this.fastGroupNodes.length) {
             return;
         }
-        this.clearScheduledRun();
-        if (this.fastGroupNodes.length)
-            this.subscribeGraphChanges();
+        this.subscribeGraphChanges();
+        this.invalidateGroups();
         for (const node of this.fastGroupNodes) {
             node.refreshWidgets();
         }
     }
-    scheduleRun(ms = 500) {
-        if (this.runScheduledForMs && ms < this.runScheduledForMs) {
-            this.clearScheduledRun();
-        }
-        if (!this.runScheduledForMs && this.fastGroupNodes.length) {
-            this.runScheduledForMs = ms;
-            this.runScheduleTimeout = setTimeout(() => {
-                this.runScheduleAnimation = requestAnimationFrame(() => this.run());
-            }, ms);
-        }
-    }
-    clearScheduledRun() {
-        this.runScheduleTimeout && clearTimeout(this.runScheduleTimeout);
-        this.runScheduleAnimation && cancelAnimationFrame(this.runScheduleAnimation);
-        this.runScheduleTimeout = null;
-        this.runScheduleAnimation = null;
-        this.runScheduledForMs = null;
+    onGraphSwitched() {
+        this.invalidateGroups();
     }
     getBoundingsForAllNodes() {
         if (!this.cachedNodeBoundings) {
@@ -159,10 +113,10 @@ class FastGroupsService {
         var _a;
         var _b, _c;
         const canvas = app.canvas;
-        const graph = (_b = canvas.getCurrentGraph()) !== null && _b !== void 0 ? _b : app.graph;
+        const graph = app.graph;
         if (!canvas.selected_group_moving &&
             (!this.groupsUnsorted.length || now - this.msLastUnsorted > this.msThreshold)) {
-            this.groupsUnsorted = [...graph._groups];
+            this.groupsUnsorted = [...((_b = graph._groups) !== null && _b !== void 0 ? _b : [])];
             const subgraphs = (_a = graph.subgraphs) === null || _a === void 0 ? void 0 : _a.values();
             if (subgraphs) {
                 let s;
@@ -203,6 +157,11 @@ class FastGroupsService {
         return this.groupsSortedPosition;
     }
     getGroups(sort) {
+        const graph = app.graph;
+        if (this.groupsGraph !== graph) {
+            this.groupsGraph = graph;
+            this.invalidateGroups();
+        }
         const now = +new Date();
         if (sort === "alphanumeric") {
             return this.getGroupsAlpha(now);

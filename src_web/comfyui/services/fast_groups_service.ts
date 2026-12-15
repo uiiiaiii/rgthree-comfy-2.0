@@ -3,7 +3,7 @@ import type {BaseFastGroupsModeChanger} from "../fast_groups_muter.js";
 
 import {app} from "scripts/app.js";
 import {getGraphDependantNodeKey, getGroupNodes, reduceNodesDepthFirst} from "../utils.js";
-import {watchGraphChanges} from "../utils_graph_change.js";
+import {BatchedGraphRefreshService} from "./batched_graph_refresh_service.js";
 
 type Vector4 = [number, number, number, number];
 
@@ -13,7 +13,7 @@ type Vector4 = [number, number, number, number];
  * A service that keeps global state that can be shared by multiple FastGroupsMuter or
  * FastGroupsBypasser nodes rather than calculate it on it's own.
  */
-class FastGroupsService {
+class FastGroupsService extends BatchedGraphRefreshService {
   private msThreshold = 400;
   private msLastUnsorted = 0;
   private msLastAlpha = 0;
@@ -25,27 +25,19 @@ class FastGroupsService {
 
   private readonly fastGroupNodes: BaseFastGroupsModeChanger[] = [];
 
-  private runScheduledForMs: number | null = null;
-  private runScheduleTimeout: number | null = null;
-  private runScheduleAnimation: number | null = null;
-
   private cachedNodeBoundings: {[key: string]: Vector4} | null = null;
 
-  /** Graphs currently watched for `change`, and their unsubscribe handles. */
-  private watchedGraphs = new Set<any>();
-  private unsubscribers: Array<() => void> = [];
+  /**
+   * The graph the group caches were built from. ComfyUI swaps the graph object on a workflow
+   * switch, so a different graph means every cached list is stale.
+   */
+  private groupsGraph: any = null;
 
-  constructor() {
-    // Listeners live on the controller nodes themselves; see refreshNow().
-  }
-
-  /** Recompute group membership and refresh every controller immediately. */
+  /** Recompute group membership and refresh every controller on the next microtask. */
   refreshNow() {
     if (!this.fastGroupNodes.length) return;
     this.invalidateGroups();
-    for (const node of this.fastGroupNodes) {
-      node.refreshWidgets();
-    }
+    this.scheduleRun();
   }
 
   addFastGroupNode(node: BaseFastGroupsModeChanger) {
@@ -53,8 +45,9 @@ class FastGroupsService {
     // A newly added node may belong to a different workflow. Invalidate once and coalesce the
     // registrations from a graph load into a single refresh on the next frame.
     this.invalidateGroups();
+    this.attachGraphSwitchListener();
     this.subscribeGraphChanges();
-    this.scheduleRun(32);
+    this.scheduleRun();
   }
 
   removeFastGroupNode(node: BaseFastGroupsModeChanger) {
@@ -68,40 +61,7 @@ class FastGroupsService {
       this.unsubscribeGraphChanges();
     }
     this.invalidateGroups();
-    this.scheduleRun(32);
-  }
-
-  /**
-   * Watch `graph.change` on the current graph (and its subgraphs) so any mutation
-   * — including dragging a node into or out of a group — schedules a refresh.
-   */
-  private subscribeGraphChanges() {
-    if (this.unsubscribers.length) return;
-    const addGraph = (graph: any) => {
-      if (!graph || this.watchedGraphs.has(graph)) return;
-      this.watchedGraphs.add(graph);
-      this.unsubscribers.push(
-        watchGraphChanges(graph, () => this.scheduleRun(30)),
-      );
-    };
-    addGraph(app.graph);
-    // Subgraphs are separate LGraph instances with their own change hook.
-    const subgraphs = (app.graph as any)?.subgraphs;
-    if (subgraphs?.values) {
-      for (const sub of subgraphs.values()) addGraph(sub);
-    }
-  }
-
-  private unsubscribeGraphChanges() {
-    for (const off of this.unsubscribers) {
-      try {
-        off();
-      } catch (e) {
-        console.error(e);
-      }
-    }
-    this.unsubscribers.length = 0;
-    this.watchedGraphs.clear();
+    this.scheduleRun();
   }
 
   private invalidateGroups() {
@@ -114,39 +74,26 @@ class FastGroupsService {
     this.msLastPosition = 0;
   }
 
-  private run() {
-    // We only run if we're scheduled, so if we're not, then bail.
-    if (!this.runScheduledForMs) {
+  protected override hasTargets() {
+    return this.fastGroupNodes.length > 0;
+  }
+
+  protected override run() {
+    if (!this.fastGroupNodes.length) {
       return;
     }
-    this.clearScheduledRun();
     // Re-subscribe so a workflow switch (new graph object) keeps firing events.
-    if (this.fastGroupNodes.length) this.subscribeGraphChanges();
+    this.subscribeGraphChanges();
+    // A `graph.change` may be the group creation itself; drop the 400ms group cache so this
+    // refresh sees the new group instead of waiting for the next unrelated change.
+    this.invalidateGroups();
     for (const node of this.fastGroupNodes) {
       node.refreshWidgets();
     }
   }
 
-  private scheduleRun(ms = 500) {
-    // If we got a request for an immediate schedule and already have on scheduled for longer, then
-    // cancel the long one to expediate a fast one.
-    if (this.runScheduledForMs && ms < this.runScheduledForMs) {
-      this.clearScheduledRun();
-    }
-    if (!this.runScheduledForMs && this.fastGroupNodes.length) {
-      this.runScheduledForMs = ms;
-      this.runScheduleTimeout = setTimeout(() => {
-        this.runScheduleAnimation = requestAnimationFrame(() => this.run());
-      }, ms);
-    }
-  }
-
-  private clearScheduledRun() {
-    this.runScheduleTimeout && clearTimeout(this.runScheduleTimeout);
-    this.runScheduleAnimation && cancelAnimationFrame(this.runScheduleAnimation);
-    this.runScheduleTimeout = null;
-    this.runScheduleAnimation = null;
-    this.runScheduledForMs = null;
+  protected override onGraphSwitched() {
+    this.invalidateGroups();
   }
 
   /**
@@ -222,7 +169,9 @@ class FastGroupsService {
    */
   private getGroupsUnsorted(now: number) {
     const canvas = app.canvas;
-    const graph = canvas.getCurrentGraph() ?? app.graph;
+    // Always read the root graph, like the node controllers do: entering a subgraph must not hide
+    // the groups that live outside it. `showAllGraphs` decides what the rows display afterwards.
+    const graph = app.graph;
 
     if (
       // Don't recalculate nodes if we're moving a group (added by ComfyUI in app.js)
@@ -230,7 +179,7 @@ class FastGroupsService {
       !canvas.selected_group_moving &&
       (!this.groupsUnsorted.length || now - this.msLastUnsorted > this.msThreshold)
     ) {
-      this.groupsUnsorted = [...graph._groups];
+      this.groupsUnsorted = [...(graph._groups ?? [])];
       const subgraphs = graph.subgraphs?.values();
       if (subgraphs) {
         let s;
@@ -276,6 +225,13 @@ class FastGroupsService {
   }
 
   getGroups(sort?: string) {
+    // A workflow switch replaces the graph object; the caches are keyed to the old one, so drop
+    // them here even if no `litegraph:set-graph` event was observed in time.
+    const graph = app.graph;
+    if (this.groupsGraph !== graph) {
+      this.groupsGraph = graph;
+      this.invalidateGroups();
+    }
     const now = +new Date();
     if (sort === "alphanumeric") {
       return this.getGroupsAlpha(now);

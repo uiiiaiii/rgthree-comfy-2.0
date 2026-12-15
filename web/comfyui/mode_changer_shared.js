@@ -23,7 +23,7 @@ export function normalizeColorList(raw, mapColor) {
     return String(raw !== null && raw !== void 0 ? raw : "")
         .split(",")
         .map((color) => color.trim().toLocaleLowerCase())
-        .filter(Boolean)
+        .filter((color) => Boolean(color) && color !== "none")
         .map((color) => {
         const mapped = mapColor === null || mapColor === void 0 ? void 0 : mapColor(color);
         if (mapped) {

@@ -16,7 +16,11 @@ function buildControl(node, spec, read) {
         const values = (_b = spec.values) !== null && _b !== void 0 ? _b : [];
         const labelOf = (value) => { var _a; var _b; return (_b = (_a = spec.valueLabels) === null || _a === void 0 ? void 0 : _a[value]) !== null && _b !== void 0 ? _b : value; };
         const options = values.slice();
-        const currentText = toInputValue(current);
+        const rawText = toInputValue(current).trim();
+        const hasNoneOption = values.includes("none");
+        const currentText = hasNoneOption && (rawText === "" || rawText.toLowerCase() === "none")
+            ? "none"
+            : rawText;
         if (currentText !== "" && !options.includes(currentText)) {
             options.push(currentText);
         }

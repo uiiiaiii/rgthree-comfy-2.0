@@ -34,7 +34,8 @@ export interface RgthreePropertySpec {
 }
 
 /** Canvas colours a controller can match against, as stored. */
-const MATCH_COLORS = [
+export const MATCH_COLORS = [
+  "none",
   "red",
   "brown",
   "green",
@@ -47,10 +48,10 @@ const MATCH_COLORS = [
 ];
 
 /** The sort orders a controller can list its rows by. */
-const SORT_VALUES = ["position", "alphanumeric", "custom alphabet"];
+export const SORT_VALUES = ["position", "alphanumeric", "custom alphabet"];
 
 /** How the switches may be toggled relative to one another. */
-const TOGGLE_RESTRICTIONS = ["default", "max one", "always one"];
+export const TOGGLE_RESTRICTIONS = ["default", "max one", "always one"];
 
 /**
  * Settings shared by every controller that lists rows of switches.
@@ -71,7 +72,7 @@ const CONTROLLER_PROPERTIES: RgthreePropertySpec[] = [
     label: "matchColors",
     type: "combo",
     values: MATCH_COLORS,
-    hint: "One colour. Empty means no colour filter.",
+    hint: "One colour. none means no colour filter.",
   },
   {name: "showNav", label: "showNav", type: "boolean"},
   {name: "showAllGraphs", label: "showAllGraphs", type: "boolean"},

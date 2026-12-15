@@ -1,13 +1,15 @@
 import { app } from "../../scripts/app.js";
 import { BaseAnyInputConnectedNode } from "./base_any_input_connected_node.js";
 import { createNodeModeToggleRowWidget, formatRowLabel, hitTestRowArrow, installRowArrowOverlay, } from "./node_mode_toggle_row.js";
-import { syncNavArrows } from "./nav_support.js";
+import { scheduleControllerSync } from "./controller_sync.js";
+import { watchObjectProperty } from "./source_watch.js";
+import { MATCH_COLORS, SORT_VALUES, TOGGLE_RESTRICTIONS } from "./node_properties.js";
 import { PROPERTY_MATCH_COLORS, PROPERTY_MATCH_TITLE, PROPERTY_SHOW_ALL_GRAPHS, PROPERTY_SHOW_NAV, PROPERTY_SORT, PROPERTY_SORT_CUSTOM_ALPHA, PROPERTY_TOGGLE_RESTRICTION, filterByTitleAndColor, hookControllerProperties, normalizeColorList, sortByProperty, } from "./mode_changer_shared.js";
 import { PassThroughFollowing, SUBGRAPH_INPUT_ID, getConnectedInputNodesAndFilterPassThroughs, resolveSubgraphInputSource, } from "./utils.js";
 import { NodeTypesString } from "./constants.js";
 import { SubgraphPromotionBridge } from "./subgraph_promoted_controls.js";
 import { rgthree } from "./rgthree.js";
-import { watchGraphChanges } from "./utils_graph_change.js";
+import { SERVICE as NODE_MODE_CHANGER_SERVICE } from "./services/node_mode_changer_service.js";
 import { wait } from "../../rgthree/common/shared_utils.js";
 import { showWarning } from "../../rgthree/common/toast.js";
 export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
@@ -157,11 +159,12 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         this.serialize_widgets = true;
         this.modeOn = -1;
         this.modeOff = -1;
+        this.sourceWatchers = new Map();
         this.pendingToggleValues = null;
         this.pendingToggleNamed = null;
         this.subgraphBridge = new SubgraphPromotionBridge(this, (widget) => !!(widget === null || widget === void 0 ? void 0 : widget.nodeKey));
         this.installArrowOverlay();
-        this.properties[PROPERTY_MATCH_COLORS] = "";
+        this.properties[PROPERTY_MATCH_COLORS] = "none";
         this.properties[PROPERTY_MATCH_TITLE] = "";
         this.properties[PROPERTY_SHOW_NAV] = true;
         this.properties[PROPERTY_SHOW_ALL_GRAPHS] = true;
@@ -180,24 +183,6 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         this.hookPropertyChanges();
         return super.onConstructed();
     }
-    hookGraphChanges(graph) {
-        var _a;
-        if (graph === void 0) { graph = (_a = this.graph) !== null && _a !== void 0 ? _a : app.graph; }
-        const previousOff = this.__rgthreeGraphOff;
-        if (previousOff)
-            previousOff();
-        this.__rgthreeGraphOff = null;
-        if (!graph)
-            return;
-        this.__rgthreeGraphOff = watchGraphChanges(graph, () => {
-            if (this.__rgthreeGraphTimer)
-                return;
-            this.__rgthreeGraphTimer = setTimeout(() => {
-                this.__rgthreeGraphTimer = null;
-                this.scheduleStabilizeWidgets(0);
-            }, 30);
-        });
-    }
     hookPropertyChanges() {
         hookControllerProperties(this, new Set([
             PROPERTY_MATCH_COLORS,
@@ -211,7 +196,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
             if (name === PROPERTY_TOGGLE_RESTRICTION) {
                 this.enforceToggleRestriction();
             }
-            this.scheduleStabilizeWidgets(0);
+            NODE_MODE_CHANGER_SERVICE.scheduleRun();
         });
     }
     enforceToggleRestriction() {
@@ -253,19 +238,18 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     }
     onRemoved() {
         var _a;
+        NODE_MODE_CHANGER_SERVICE.remove(this);
         this.subgraphBridge.dispose();
+        for (const unwatch of this.sourceWatchers.values()) {
+            unwatch();
+        }
+        this.sourceWatchers.clear();
         const begin = this.__rgthreeOnGraphToPrompt;
         const end = this.__rgthreeOnGraphToPromptEnd;
         if (begin)
             rgthree.removeEventListener("graph-to-prompt", begin);
         if (end)
             rgthree.removeEventListener("graph-to-prompt-end", end);
-        const off = this.__rgthreeGraphOff;
-        if (off)
-            off();
-        this.__rgthreeGraphOff = null;
-        clearTimeout(this.__rgthreeGraphTimer);
-        this.__rgthreeGraphTimer = null;
         this.endPromptRedirect();
         (_a = super.onRemoved) === null || _a === void 0 ? void 0 : _a.call(this);
     }
@@ -295,12 +279,11 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     onAdded(graph) {
         var _a;
         (_a = super.onAdded) === null || _a === void 0 ? void 0 : _a.call(this, graph);
-        this.hookGraphChanges(graph);
+        NODE_MODE_CHANGER_SERVICE.add(this);
         this.subgraphBridge.hook(graph);
-        this.scheduleStabilizeWidgets(0);
     }
     collectAutomaticNodes() {
-        var _a, _b;
+        var _a;
         const controllerTypes = new Set([
             NodeTypesString.FAST_MUTER,
             NodeTypesString.FAST_BYPASSER,
@@ -308,18 +291,14 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
             NodeTypesString.FAST_GROUPS_BYPASSER,
             NodeTypesString.FAST_ACTIONS_BUTTON,
         ]);
-        const graphs = [app.graph];
-        if (((_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_ALL_GRAPHS]) !== false && ((_b = app.graph.subgraphs) === null || _b === void 0 ? void 0 : _b.values)) {
-            for (const subgraph of app.graph.subgraphs.values())
-                graphs.push(subgraph);
-        }
+        const showAllGraphs = ((_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_ALL_GRAPHS]) !== false;
         const nodes = [];
-        for (const graph of graphs) {
-            for (const node of graph._nodes) {
-                if (node === this || controllerTypes.has(node.type))
-                    continue;
-                nodes.push(node);
-            }
+        for (const node of NODE_MODE_CHANGER_SERVICE.getGraphNodes()) {
+            if (node === this || controllerTypes.has(node.type))
+                continue;
+            if (!showAllGraphs && node.graph !== app.graph)
+                continue;
+            nodes.push(node);
         }
         return nodes;
     }
@@ -328,7 +307,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         var _c, _d;
         const title = String((_c = (_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_MATCH_TITLE]) !== null && _c !== void 0 ? _c : "").trim();
         const colors = String((_d = (_b = this.properties) === null || _b === void 0 ? void 0 : _b[PROPERTY_MATCH_COLORS]) !== null && _d !== void 0 ? _d : "").trim();
-        return Boolean(title || colors);
+        return Boolean(title || normalizeColorList(colors).length);
     }
     getTargetNodes(linkedNodes) {
         if (linkedNodes.length)
@@ -339,11 +318,16 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     }
     configure(info) {
         var _a;
+        var _b, _c;
         super.configure(info);
+        const colors = String((_b = (_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_MATCH_COLORS]) !== null && _b !== void 0 ? _b : "").trim();
+        if (!colors || colors.toLowerCase() === "none") {
+            this.properties[PROPERTY_MATCH_COLORS] = "none";
+        }
         this.pendingToggleValues = Array.isArray(info === null || info === void 0 ? void 0 : info.widgets_values)
             ? info.widgets_values.filter((v) => typeof v === "boolean")
             : null;
-        this.pendingToggleNamed = (_a = info === null || info === void 0 ? void 0 : info.widgets_values_named) !== null && _a !== void 0 ? _a : null;
+        this.pendingToggleNamed = (_c = info === null || info === void 0 ? void 0 : info.widgets_values_named) !== null && _c !== void 0 ? _c : null;
         this.buildRowsNow();
         queueMicrotask(() => this.buildRowsNow());
     }
@@ -361,14 +345,44 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         nodes = filterByTitleAndColor(nodes, String((_f = (_b = this.properties) === null || _b === void 0 ? void 0 : _b[PROPERTY_MATCH_TITLE]) !== null && _f !== void 0 ? _f : "").trim(), filterColors, (node) => node.title, (node) => node.color);
         return sortByProperty(nodes, String((_g = (_c = this.properties) === null || _c === void 0 ? void 0 : _c[PROPERTY_SORT]) !== null && _g !== void 0 ? _g : "position"), String((_h = (_d = this.properties) === null || _d === void 0 ? void 0 : _d[PROPERTY_SORT_CUSTOM_ALPHA]) !== null && _h !== void 0 ? _h : ""), (node) => node.title, (node) => node.pos);
     }
+    watchFilterSources(nodes) {
+        const keep = new Set(nodes);
+        for (const [node, unwatch] of this.sourceWatchers) {
+            if (!keep.has(node)) {
+                unwatch();
+                this.sourceWatchers.delete(node);
+            }
+        }
+        for (const node of nodes) {
+            if (this.sourceWatchers.has(node)) {
+                continue;
+            }
+            const unwatchColor = watchObjectProperty(node, "color", () => {
+                NODE_MODE_CHANGER_SERVICE.scheduleRun();
+            });
+            const unwatchTitle = watchObjectProperty(node, "title", () => {
+                NODE_MODE_CHANGER_SERVICE.scheduleRun();
+            });
+            this.sourceWatchers.set(node, () => {
+                unwatchColor();
+                unwatchTitle();
+            });
+        }
+    }
     handleLinkedNodesStabilization(linkedNodes) {
-        var _a, _b, _c, _d, _e;
-        var _f;
+        var _a, _b, _c, _d;
+        var _e;
+        const candidates = linkedNodes.length
+            ? linkedNodes
+            : this.hasMatchCondition()
+                ? this.collectAutomaticNodes()
+                : [];
+        this.watchFilterSources(candidates);
         let changed = false;
         const nodes = this.getTargetNodes(linkedNodes);
         let index = 0;
         for (const node of nodes) {
-            const graphId = (_f = (_a = node.graph) === null || _a === void 0 ? void 0 : _a.id) !== null && _f !== void 0 ? _f : app.graph.id;
+            const graphId = (_e = (_a = node.graph) === null || _a === void 0 ? void 0 : _a.id) !== null && _e !== void 0 ? _e : app.graph.id;
             const nodeKey = `${graphId}:${node.id}`;
             let widget = this.widgets.find((w) => w.nodeKey === nodeKey);
             const label = formatRowLabel(node);
@@ -422,7 +436,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         this.pendingToggleValues = null;
         this.pendingToggleNamed = null;
         this.subgraphBridge.bindRows();
-        syncNavArrows(this, !!((_e = this.properties) === null || _e === void 0 ? void 0 : _e[PROPERTY_SHOW_NAV]));
+        scheduleControllerSync(this);
         return changed;
     }
     forceWidgetOff(widget, skipOtherNodeCheck) {
@@ -447,15 +461,15 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
 BaseNodeModeChanger.collapsible = false;
 BaseNodeModeChanger["@matchColors"] = {
     type: "combo",
-    values: ["red", "brown", "green", "blue", "pale_blue", "cyan", "purple", "yellow", "black"],
+    values: MATCH_COLORS,
     multi_select: true,
 };
 BaseNodeModeChanger["@matchTitle"] = { type: "string" };
 BaseNodeModeChanger["@showNav"] = { type: "boolean" };
 BaseNodeModeChanger["@showAllGraphs"] = { type: "boolean" };
-BaseNodeModeChanger["@sort"] = { type: "combo", values: ["position", "alphanumeric", "custom alphabet"] };
+BaseNodeModeChanger["@sort"] = { type: "combo", values: SORT_VALUES };
 BaseNodeModeChanger["@customSortAlphabet"] = { type: "string" };
 BaseNodeModeChanger["@toggleRestriction"] = {
     type: "combo",
-    values: ["default", "max one", "always one"],
+    values: TOGGLE_RESTRICTIONS,
 };
