@@ -177,6 +177,7 @@ git clone https://github.com/uiiiaiii/rgthree-comfy-2.0.git
 - 修复控制器显示问题
 - 修复切换工作流后，分组开关列表仍沿用旧缓存
 - 修复「匹配颜色」下拉框不出现 `none` 选项
+- 修复分组开关在子节点内无法发现子节点外部组框问题
 
 ## 2.0.3
 
