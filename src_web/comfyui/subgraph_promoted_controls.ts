@@ -168,6 +168,61 @@ export class SubgraphPromotionBridge {
     this.pruneHosts();
   }
 
+  /**
+   * Re-resolves host input widgets that were left unbound during graph load.
+   *
+   * ComfyUI configures subgraphs before the root graph's nodes exist, and configures the root's
+   * SubgraphNode before this controller has rebuilt its rows. At that moment the platform cannot
+   * match the subgraph input link to a source widget, so the host input gets no `widgetId` and
+   * stops driving the inner switch even though the link itself survives. Calling the host's
+   * rebuild hook once our rows exist restores that binding.
+   */
+  refreshHostBindings(): void {
+    const graph = this.controller?.graph;
+    const rootGraph = graph?.rootGraph ?? app.graph;
+    if (!graph || !rootGraph || graph === rootGraph) {
+      return;
+    }
+
+    const hosts: any[] = [];
+    const seen = new Set<any>();
+    const walk = (current: any): boolean => {
+      if (!current || seen.has(current)) {
+        return false;
+      }
+      seen.add(current);
+      let contains = false;
+      for (const node of current.nodes ?? []) {
+        if (node === this.controller) {
+          contains = true;
+        }
+        if (node?.subgraph && walk(node.subgraph)) {
+          hosts.push(node);
+          contains = true;
+        }
+      }
+      return contains;
+    };
+    walk(rootGraph);
+
+    for (const host of hosts) {
+      const subgraph = host?.subgraph;
+      const needsRebuild = (host.inputs ?? []).some((input: any) => {
+        if (!input?._subgraphSlot || input.widgetId) {
+          return false;
+        }
+        return (input._subgraphSlot.linkIds ?? []).some((linkId: any) => {
+          const link = subgraph?.getLink?.(linkId);
+          const resolved = link?.resolve?.(subgraph);
+          return resolved?.inputNode === this.controller && !!resolved?.input?.widget;
+        });
+      });
+      if (needsRebuild && typeof host.rebuildInputWidgetBindings === "function") {
+        host.rebuildInputWidgetBindings();
+      }
+    }
+  }
+
   /** Mirrors a row's value into every promoted host after the row's own action changed it. */
   syncFromRow(sourceWidget: ControllerRow): void {
     for (const subgraphNode of [...this.hosts]) {

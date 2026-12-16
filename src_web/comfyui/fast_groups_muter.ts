@@ -32,6 +32,7 @@ import {
   filterByTitleAndColor,
   hookControllerProperties,
   normalizeColorList,
+  planRowInputSlots,
   sortByProperty,
 } from "./mode_changer_shared.js";
 function getFastGroupKey(group: LGraphGroup) {
@@ -146,7 +147,9 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
     }
     // Same reasoning as the per-node controller: build before first paint, and again in a
     // microtask so groups added later in the same synchronous load are picked up too.
-    this.refreshWidgets();
+    // The synchronous pass must not prune: groups in the root graph are only added after
+    // subgraphs are configured, so pruning here would delete linked row slots.
+    this.refreshWidgets(false);
     queueMicrotask(() => this.refreshWidgets());
   }
 
@@ -193,7 +196,7 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
     }
   }
 
-  refreshWidgets() {
+  refreshWidgets(prune = true) {
     let sort = this.getPropString(PROPERTY_SORT, '') || "position";
     let customAlpha = "";
     if (sort === "custom alphabet") {
@@ -238,6 +241,21 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
     ).filter((group) => showAllGraphs || group.graph === currentGraph);
 
     // Go over the groups
+    const plannedSlots = planRowInputSlots(
+      this,
+      visibleGroups
+        .filter((group) => {
+          const groupKey = getFastGroupKey(group);
+          return !(this.widgets ?? []).some((w: any) => w?.fastGroupKey === groupKey);
+        })
+        .map((group) => ({
+          target: group,
+          nodeKey: getFastGroupKey(group),
+          identity: (group as any).id ?? group.title,
+          label: `Enable ${group.title}`,
+        })),
+    );
+
     let index = 0;
     for (const group of visibleGroups) {
       let isDirty = false;
@@ -247,7 +265,7 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
         (w) => (w as FastGroupsToggleRowWidget).fastGroupKey === groupKey,
       ) as FastGroupsToggleRowWidget;
       if (!widget) {
-        widget = createFastGroupsToggleRowWidget(group, this, groupKey);
+        widget = createFastGroupsToggleRowWidget(group, this, groupKey, plannedSlots.get(group));
         // Only the height changes when a row is added; see the node controller for why the
         // width must be left to the user and the platform's persisted `size`.
         const needed = this.computeSize();
@@ -282,26 +300,32 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
       index++;
     }
 
-    // Remove everything past the rows we just kept. `index` must not advance here:
-    // each removal shifts the array left, so a post-increment would skip entries.
-    while ((this.widgets || [])[index]) {
-      this.removeWidget(index);
-    }
+    if (prune) {
+      // Remove everything past the rows we just kept. `index` must not advance here:
+      // each removal shifts the array left, so a post-increment would skip entries.
+      while ((this.widgets || [])[index]) {
+        this.removeWidget(index);
+      }
 
-    // Drop BOOLEAN slots whose row is gone, mirroring the per-node controller. A slot restored by
-    // configure() would otherwise outlive its row and keep a promoted input attached to a switch
-    // that no longer exists.
-    if (this.inputs) {
-      for (let i = this.inputs.length - 1; i >= 0; i--) {
-        const input = this.inputs[i] as any;
-        const isRowSlot = (this.widgets ?? []).some((w: any) => w.inputSlot === input);
-        if (!isRowSlot && input.type === "BOOLEAN") {
-          this.removeInput(i);
+      // Drop BOOLEAN slots whose row is gone, mirroring the per-node controller. A slot restored by
+      // configure() would otherwise outlive its row and keep a promoted input attached to a switch
+      // that no longer exists.
+      if (this.inputs) {
+        for (let i = this.inputs.length - 1; i >= 0; i--) {
+          const input = this.inputs[i] as any;
+          const isRowSlot = (this.widgets ?? []).some((w: any) => w.inputSlot === input);
+          if (!isRowSlot && input.type === "BOOLEAN") {
+            this.removeInput(i);
+          }
         }
       }
     }
 
     // Re-apply the Nodes 2.0 arrows; the classic canvas draws its own.
+    // Rows built after the graph's link pass still need their official connection-suppressed state
+    // recomputed, then any host interface bindings repaired.
+    (this as any).updateComputedDisabled?.();
+    this.subgraphBridge.refreshHostBindings();
     this.subgraphBridge.bindRows();
     scheduleControllerSync(this);
   }
@@ -517,6 +541,7 @@ function createFastGroupsToggleRowWidget(
   group: LGraphGroup,
   node: BaseFastGroupsModeChanger,
   fastGroupKey: string,
+  reusableSlot?: any,
 ): FastGroupsToggleRowWidget {  // Native `toggle` widget: ComfyUI's own BooleanWidget draws it, and pairing it with a
   // BOOLEAN input slot makes the switch a real socket — linkable, and promotable to a
   // subgraph parameter. A hand-built DOM row can do neither.
@@ -543,11 +568,14 @@ function createFastGroupsToggleRowWidget(
   widget.group = group;
   // Reuse the slot restored by configure(), exactly like the per-node controller. A promoted
   // subgraph input stays attached to that original slot, so appending a duplicate would leave
-  // the host switch bound to a row the platform no longer sees.
+  // the host switch bound to a row the platform no longer sees. The controller pre-assigns the
+  // restored slots; keep the exact-name lookup as fallback for direct callers.
   const slot =
+    reusableSlot ??
     node.inputs?.find(
       (input: any) => input?.name === fastGroupKey && input?.type === "BOOLEAN",
-    ) ?? node.addInput(fastGroupKey, "BOOLEAN", {widget, label});
+    ) ??
+    node.addInput(fastGroupKey, "BOOLEAN", {widget, label});
   if (slot) {
     slot.widget = widget;
     slot.label = label;

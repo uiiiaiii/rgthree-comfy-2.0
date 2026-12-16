@@ -140,6 +140,7 @@ export function createNodeModeToggleRowWidget(
   targetNode: LGraphNode,
   controller: any,
   nodeKey: string,
+  reusableSlot?: any,
 ): NodeModeToggleRowWidget {
   // The platform's BooleanWidget draws the name beside the switch, so it only gets the
   // leftover width. A bare title is not enough either: several nodes often share a title
@@ -171,14 +172,16 @@ export function createNodeModeToggleRowWidget(
   widget.targetNode = targetNode;
 
   // The socket. `widget` links the slot to this toggle so the platform keeps the two in
-  // sync and recognises the pair as one input. During configure(), the serialized slot and its
-  // link have already been restored: reuse that slot by its stable nodeKey instead of appending a
-  // replacement. The stabilization pass removes unclaimed old slots, which would otherwise delete
-  // the original slot and disconnect a promoted subgraph input.
+  // sync and recognises the pair as one input. The controller pre-assigns restored slots before
+  // this factory runs; fall back to the exact serialized slot name for direct callers, and only
+  // append a replacement when there is genuinely no slot to reuse. Slot names are left untouched
+  // so frontend link realignment and pruning stay consistent.
   const slot =
+    reusableSlot ??
     controller.inputs?.find(
       (input: any) => input?.name === nodeKey && input?.type === "BOOLEAN",
-    ) ?? controller.addInput(nodeKey, "BOOLEAN", {widget, label});
+    ) ??
+    controller.addInput(nodeKey, "BOOLEAN", {widget, label});
   slot.widget = widget;
   slot.label = label;
   widget.inputSlot = slot ?? null;

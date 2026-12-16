@@ -10,7 +10,7 @@ import { watchObjectProperty } from "./source_watch.js";
 import { MATCH_COLORS, SORT_VALUES, TOGGLE_RESTRICTIONS } from "./node_properties.js";
 import { watchNodeMode } from "./mode_watch.js";
 import { SubgraphPromotionBridge } from "./subgraph_promoted_controls.js";
-import { PROPERTY_MATCH_COLORS, PROPERTY_MATCH_TITLE, PROPERTY_SHOW_ALL_GRAPHS, PROPERTY_SHOW_NAV, PROPERTY_SORT, PROPERTY_SORT_CUSTOM_ALPHA, PROPERTY_TOGGLE_RESTRICTION as PROPERTY_RESTRICTION, applyToggleRestriction, filterByTitleAndColor, hookControllerProperties, normalizeColorList, sortByProperty, } from "./mode_changer_shared.js";
+import { PROPERTY_MATCH_COLORS, PROPERTY_MATCH_TITLE, PROPERTY_SHOW_ALL_GRAPHS, PROPERTY_SHOW_NAV, PROPERTY_SORT, PROPERTY_SORT_CUSTOM_ALPHA, PROPERTY_TOGGLE_RESTRICTION as PROPERTY_RESTRICTION, applyToggleRestriction, filterByTitleAndColor, hookControllerProperties, normalizeColorList, planRowInputSlots, sortByProperty, } from "./mode_changer_shared.js";
 function getFastGroupKey(group) {
     var _a;
     var _b, _c;
@@ -59,7 +59,7 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
         if (!colors || colors.toLowerCase() === "none") {
             this.properties[PROPERTY_MATCH_COLORS] = "none";
         }
-        this.refreshWidgets();
+        this.refreshWidgets(false);
         queueMicrotask(() => this.refreshWidgets());
     }
     onAdded(graph) {
@@ -98,9 +98,9 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
             });
         }
     }
-    refreshWidgets() {
-        var _a, _b, _c, _d;
-        var _e, _f, _g, _h, _j;
+    refreshWidgets(prune = true) {
+        var _a, _b, _c, _d, _e, _f;
+        var _g, _h, _j, _k, _l;
         let sort = this.getPropString(PROPERTY_SORT, '') || "position";
         let customAlpha = "";
         if (sort === "custom alphabet") {
@@ -113,17 +113,29 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
                 customAlpha = "";
             }
         }
-        const root = (_e = (_a = this.graph) === null || _a === void 0 ? void 0 : _a.rootGraph) !== null && _e !== void 0 ? _e : app.graph;
+        const root = (_g = (_a = this.graph) === null || _a === void 0 ? void 0 : _a.rootGraph) !== null && _g !== void 0 ? _g : app.graph;
         let groups = [...FAST_GROUPS_SERVICE.getGroups(sort, root)];
         this.watchGroupSources(groups);
         if (sort === "custom alphabet") {
             groups = sortByProperty(groups, sort, customAlpha, (group) => group.title, (group) => group._pos);
         }
-        const filterColors = normalizeColorList((_f = (_b = this.properties) === null || _b === void 0 ? void 0 : _b[PROPERTY_MATCH_COLORS]) !== null && _f !== void 0 ? _f : "", (color) => { var _a; return (_a = LGraphCanvas.node_colors[color]) === null || _a === void 0 ? void 0 : _a.groupcolor; });
+        const filterColors = normalizeColorList((_h = (_b = this.properties) === null || _b === void 0 ? void 0 : _b[PROPERTY_MATCH_COLORS]) !== null && _h !== void 0 ? _h : "", (color) => { var _a; return (_a = LGraphCanvas.node_colors[color]) === null || _a === void 0 ? void 0 : _a.groupcolor; });
         const matchTitle = this.getPropString(PROPERTY_MATCH_TITLE, '').trim();
         const showAllGraphs = (_c = this.properties) === null || _c === void 0 ? void 0 : _c[PROPERTY_SHOW_ALL_GRAPHS];
-        const currentGraph = (_h = (_g = app.canvas.getCurrentGraph()) !== null && _g !== void 0 ? _g : this.graph) !== null && _h !== void 0 ? _h : root;
+        const currentGraph = (_k = (_j = app.canvas.getCurrentGraph()) !== null && _j !== void 0 ? _j : this.graph) !== null && _k !== void 0 ? _k : root;
         const visibleGroups = filterByTitleAndColor(groups, matchTitle, filterColors, (group) => group.title, (group) => group.color).filter((group) => showAllGraphs || group.graph === currentGraph);
+        const plannedSlots = planRowInputSlots(this, visibleGroups
+            .filter((group) => {
+            var _a;
+            const groupKey = getFastGroupKey(group);
+            return !((_a = this.widgets) !== null && _a !== void 0 ? _a : []).some((w) => (w === null || w === void 0 ? void 0 : w.fastGroupKey) === groupKey);
+        })
+            .map((group) => { var _a; return ({
+            target: group,
+            nodeKey: getFastGroupKey(group),
+            identity: (_a = group.id) !== null && _a !== void 0 ? _a : group.title,
+            label: `Enable ${group.title}`,
+        }); }));
         let index = 0;
         for (const group of visibleGroups) {
             let isDirty = false;
@@ -131,7 +143,7 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
             const groupKey = getFastGroupKey(group);
             let widget = this.widgets.find((w) => w.fastGroupKey === groupKey);
             if (!widget) {
-                widget = createFastGroupsToggleRowWidget(group, this, groupKey);
+                widget = createFastGroupsToggleRowWidget(group, this, groupKey, plannedSlots.get(group));
                 const needed = this.computeSize();
                 this.setSize([this.size[0], Math.max(this.size[1], needed[1])]);
                 isDirty = true;
@@ -158,18 +170,22 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
             }
             index++;
         }
-        while ((this.widgets || [])[index]) {
-            this.removeWidget(index);
-        }
-        if (this.inputs) {
-            for (let i = this.inputs.length - 1; i >= 0; i--) {
-                const input = this.inputs[i];
-                const isRowSlot = ((_j = this.widgets) !== null && _j !== void 0 ? _j : []).some((w) => w.inputSlot === input);
-                if (!isRowSlot && input.type === "BOOLEAN") {
-                    this.removeInput(i);
+        if (prune) {
+            while ((this.widgets || [])[index]) {
+                this.removeWidget(index);
+            }
+            if (this.inputs) {
+                for (let i = this.inputs.length - 1; i >= 0; i--) {
+                    const input = this.inputs[i];
+                    const isRowSlot = ((_l = this.widgets) !== null && _l !== void 0 ? _l : []).some((w) => w.inputSlot === input);
+                    if (!isRowSlot && input.type === "BOOLEAN") {
+                        this.removeInput(i);
+                    }
                 }
             }
         }
+        (_f = (_e = this).updateComputedDisabled) === null || _f === void 0 ? void 0 : _f.call(_e);
+        this.subgraphBridge.refreshHostBindings();
         this.subgraphBridge.bindRows();
         scheduleControllerSync(this);
     }
@@ -335,7 +351,7 @@ function jumpToGroup(node, group) {
     ];
     (_c = canvas.setDirty) === null || _c === void 0 ? void 0 : _c.call(canvas, true, true);
 }
-function createFastGroupsToggleRowWidget(group, node, fastGroupKey) {
+function createFastGroupsToggleRowWidget(group, node, fastGroupKey, reusableSlot) {
     var _a;
     var _b, _c;
     const label = `Enable ${group.title}`;
@@ -347,7 +363,7 @@ function createFastGroupsToggleRowWidget(group, node, fastGroupKey) {
     }
     widget.fastGroupKey = fastGroupKey;
     widget.group = group;
-    const slot = (_c = (_a = node.inputs) === null || _a === void 0 ? void 0 : _a.find((input) => (input === null || input === void 0 ? void 0 : input.name) === fastGroupKey && (input === null || input === void 0 ? void 0 : input.type) === "BOOLEAN")) !== null && _c !== void 0 ? _c : node.addInput(fastGroupKey, "BOOLEAN", { widget, label });
+    const slot = (_c = reusableSlot !== null && reusableSlot !== void 0 ? reusableSlot : (_a = node.inputs) === null || _a === void 0 ? void 0 : _a.find((input) => (input === null || input === void 0 ? void 0 : input.name) === fastGroupKey && (input === null || input === void 0 ? void 0 : input.type) === "BOOLEAN")) !== null && _c !== void 0 ? _c : node.addInput(fastGroupKey, "BOOLEAN", { widget, label });
     if (slot) {
         slot.widget = widget;
         slot.label = label;

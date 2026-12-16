@@ -92,6 +92,54 @@ export class SubgraphPromotionBridge {
         }
         this.pruneHosts();
     }
+    refreshHostBindings() {
+        var _a;
+        var _b, _c;
+        const graph = (_a = this.controller) === null || _a === void 0 ? void 0 : _a.graph;
+        const rootGraph = (_b = graph === null || graph === void 0 ? void 0 : graph.rootGraph) !== null && _b !== void 0 ? _b : app.graph;
+        if (!graph || !rootGraph || graph === rootGraph) {
+            return;
+        }
+        const hosts = [];
+        const seen = new Set();
+        const walk = (current) => {
+            var _a;
+            if (!current || seen.has(current)) {
+                return false;
+            }
+            seen.add(current);
+            let contains = false;
+            for (const node of (_a = current.nodes) !== null && _a !== void 0 ? _a : []) {
+                if (node === this.controller) {
+                    contains = true;
+                }
+                if ((node === null || node === void 0 ? void 0 : node.subgraph) && walk(node.subgraph)) {
+                    hosts.push(node);
+                    contains = true;
+                }
+            }
+            return contains;
+        };
+        walk(rootGraph);
+        for (const host of hosts) {
+            const subgraph = host === null || host === void 0 ? void 0 : host.subgraph;
+            const needsRebuild = ((_c = host.inputs) !== null && _c !== void 0 ? _c : []).some((input) => {
+                var _a;
+                if (!(input === null || input === void 0 ? void 0 : input._subgraphSlot) || input.widgetId) {
+                    return false;
+                }
+                return ((_a = input._subgraphSlot.linkIds) !== null && _a !== void 0 ? _a : []).some((linkId) => {
+                    var _a, _b, _c;
+                    const link = (_a = subgraph === null || subgraph === void 0 ? void 0 : subgraph.getLink) === null || _a === void 0 ? void 0 : _a.call(subgraph, linkId);
+                    const resolved = (_b = link === null || link === void 0 ? void 0 : link.resolve) === null || _b === void 0 ? void 0 : _b.call(link, subgraph);
+                    return (resolved === null || resolved === void 0 ? void 0 : resolved.inputNode) === this.controller && !!((_c = resolved === null || resolved === void 0 ? void 0 : resolved.input) === null || _c === void 0 ? void 0 : _c.widget);
+                });
+            });
+            if (needsRebuild && typeof host.rebuildInputWidgetBindings === "function") {
+                host.rebuildInputWidgetBindings();
+            }
+        }
+    }
     syncFromRow(sourceWidget) {
         for (const subgraphNode of [...this.hosts]) {
             if (!(subgraphNode === null || subgraphNode === void 0 ? void 0 : subgraphNode.graph)) {

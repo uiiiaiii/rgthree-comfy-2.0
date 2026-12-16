@@ -4,7 +4,7 @@ import { createNodeModeToggleRowWidget, formatRowLabel, hitTestRowArrow, install
 import { scheduleControllerSync } from "./controller_sync.js";
 import { watchObjectProperty } from "./source_watch.js";
 import { MATCH_COLORS, SORT_VALUES, TOGGLE_RESTRICTIONS } from "./node_properties.js";
-import { PROPERTY_MATCH_COLORS, PROPERTY_MATCH_TITLE, PROPERTY_SHOW_ALL_GRAPHS, PROPERTY_SHOW_NAV, PROPERTY_SORT, PROPERTY_SORT_CUSTOM_ALPHA, PROPERTY_TOGGLE_RESTRICTION, filterByTitleAndColor, hookControllerProperties, normalizeColorList, sortByProperty, } from "./mode_changer_shared.js";
+import { PROPERTY_MATCH_COLORS, PROPERTY_MATCH_TITLE, PROPERTY_SHOW_ALL_GRAPHS, PROPERTY_SHOW_NAV, PROPERTY_SORT, PROPERTY_SORT_CUSTOM_ALPHA, PROPERTY_TOGGLE_RESTRICTION, filterByTitleAndColor, hookControllerProperties, normalizeColorList, planRowInputSlots, sortByProperty, } from "./mode_changer_shared.js";
 import { PassThroughFollowing, SUBGRAPH_INPUT_ID, getConnectedInputNodesAndFilterPassThroughs, resolveSubgraphInputSource, } from "./utils.js";
 import { NodeTypesString } from "./constants.js";
 import { SubgraphPromotionBridge } from "./subgraph_promoted_controls.js";
@@ -330,14 +330,14 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
             ? info.widgets_values.filter((v) => typeof v === "boolean")
             : null;
         this.pendingToggleNamed = (_c = info === null || info === void 0 ? void 0 : info.widgets_values_named) !== null && _c !== void 0 ? _c : null;
-        this.buildRowsNow();
+        this.buildRowsNow(false);
         queueMicrotask(() => this.buildRowsNow());
     }
-    buildRowsNow() {
+    buildRowsNow(prune = true) {
         if (!this.graph) {
             return;
         }
-        this.handleLinkedNodesStabilization(getConnectedInputNodesAndFilterPassThroughs(this));
+        this.handleLinkedNodesStabilization(getConnectedInputNodesAndFilterPassThroughs(this), prune);
     }
     filterAndSortNodes(linkedNodes) {
         var _a, _b, _c, _d;
@@ -371,9 +371,9 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
             });
         }
     }
-    handleLinkedNodesStabilization(linkedNodes) {
-        var _a, _b, _c, _d;
-        var _e;
+    handleLinkedNodesStabilization(linkedNodes, prune = true) {
+        var _a, _b, _c, _d, _e, _f;
+        var _g;
         const candidates = linkedNodes.length
             ? linkedNodes
             : this.hasMatchCondition()
@@ -382,9 +382,28 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         this.watchFilterSources(candidates);
         let changed = false;
         const nodes = this.getTargetNodes(linkedNodes);
+        const plannedSlots = planRowInputSlots(this, nodes
+            .filter((node) => {
+            var _a;
+            var _b;
+            const graphId = (_b = (_a = node.graph) === null || _a === void 0 ? void 0 : _a.id) !== null && _b !== void 0 ? _b : app.graph.id;
+            const nodeKey = `${graphId}:${node.id}`;
+            return !this.widgets.some((w) => w.nodeKey === nodeKey);
+        })
+            .map((node) => {
+            var _a;
+            var _b;
+            const graphId = (_b = (_a = node.graph) === null || _a === void 0 ? void 0 : _a.id) !== null && _b !== void 0 ? _b : app.graph.id;
+            return {
+                target: node,
+                nodeKey: `${graphId}:${node.id}`,
+                identity: node.id,
+                label: formatRowLabel(node),
+            };
+        }));
         let index = 0;
         for (const node of nodes) {
-            const graphId = (_e = (_a = node.graph) === null || _a === void 0 ? void 0 : _a.id) !== null && _e !== void 0 ? _e : app.graph.id;
+            const graphId = (_g = (_a = node.graph) === null || _a === void 0 ? void 0 : _a.id) !== null && _g !== void 0 ? _g : app.graph.id;
             const nodeKey = `${graphId}:${node.id}`;
             let widget = this.widgets.find((w) => w.nodeKey === nodeKey);
             const label = formatRowLabel(node);
@@ -392,7 +411,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
             const indexedValue = (_c = this.pendingToggleValues) === null || _c === void 0 ? void 0 : _c[index];
             const pending = typeof namedValue === "boolean" ? namedValue : indexedValue;
             if (!widget) {
-                widget = createNodeModeToggleRowWidget(node, this, nodeKey);
+                widget = createNodeModeToggleRowWidget(node, this, nodeKey, plannedSlots.get(node));
                 if (!widget) {
                     continue;
                 }
@@ -417,17 +436,19 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
             }
             index++;
         }
-        while (this.widgets.length > index) {
-            this.removeWidget(index);
-            changed = true;
-        }
-        if (this.inputs) {
-            for (let i = this.inputs.length - 1; i >= 0; i--) {
-                const input = this.inputs[i];
-                const isRowSlot = this.widgets.some((w) => w.inputSlot === input);
-                if (!isRowSlot && input.type === "BOOLEAN") {
-                    this.removeInput(i);
-                    changed = true;
+        if (prune) {
+            while (this.widgets.length > index) {
+                this.removeWidget(index);
+                changed = true;
+            }
+            if (this.inputs) {
+                for (let i = this.inputs.length - 1; i >= 0; i--) {
+                    const input = this.inputs[i];
+                    const isRowSlot = this.widgets.some((w) => w.inputSlot === input);
+                    if (!isRowSlot && input.type === "BOOLEAN") {
+                        this.removeInput(i);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -437,6 +458,8 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         }
         this.pendingToggleValues = null;
         this.pendingToggleNamed = null;
+        (_f = (_e = this).updateComputedDisabled) === null || _f === void 0 ? void 0 : _f.call(_e);
+        this.subgraphBridge.refreshHostBindings();
         this.subgraphBridge.bindRows();
         scheduleControllerSync(this);
         return changed;

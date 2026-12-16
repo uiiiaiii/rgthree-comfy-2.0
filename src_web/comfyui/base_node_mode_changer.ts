@@ -22,6 +22,7 @@ import {
   filterByTitleAndColor,
   hookControllerProperties,
   normalizeColorList,
+  planRowInputSlots,
   sortByProperty,
 } from "./mode_changer_shared.js";
 import {
@@ -456,16 +457,23 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     // now runs once the whole graph is loaded, yet still before the browser paints: that second
     // pass is what actually closes the gap. The debounced stabilisation pass stays as a safety
     // net for anything neither pass could resolve.
-    this.buildRowsNow();
+    this.buildRowsNow(false);
     queueMicrotask(() => this.buildRowsNow());
   }
 
-  /** Creates the rows immediately, without waiting for the debounced stabilisation pass. */
-  private buildRowsNow(): void {
+  /**
+   * Creates the rows immediately, without waiting for the debounced stabilisation pass.
+   *
+   * `prune` is false for the synchronous `configure` pass: when this controller lives inside a
+   * subgraph it is configured before the root graph's nodes exist, so matched nodes (and rows)
+   * are temporarily missing. Deleting their input slots then would disconnect promoted subgraph
+   * inputs before the post-configure pass gets a chance to rebuild the rows.
+   */
+  private buildRowsNow(prune = true): void {
     if (!this.graph) {
       return;
     }
-    this.handleLinkedNodesStabilization(getConnectedInputNodesAndFilterPassThroughs(this));
+    this.handleLinkedNodesStabilization(getConnectedInputNodesAndFilterPassThroughs(this), prune);
   }
 
   private filterAndSortNodes(linkedNodes: LGraphNode[]) {
@@ -522,7 +530,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     }
   }
 
-  override handleLinkedNodesStabilization(linkedNodes: LGraphNode[]) {
+  override handleLinkedNodesStabilization(linkedNodes: LGraphNode[], prune = true) {
     const candidates = linkedNodes.length
       ? linkedNodes
       : this.hasMatchCondition()
@@ -532,6 +540,25 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
 
     let changed = false;
     const nodes = this.getTargetNodes(linkedNodes);
+
+    const plannedSlots = planRowInputSlots(
+      this,
+      nodes
+        .filter((node) => {
+          const graphId = node.graph?.id ?? app.graph.id;
+          const nodeKey = `${graphId}:${node.id}`;
+          return !this.widgets.some((w) => (w as any).nodeKey === nodeKey);
+        })
+        .map((node) => {
+          const graphId = node.graph?.id ?? app.graph.id;
+          return {
+            target: node,
+            nodeKey: `${graphId}:${node.id}`,
+            identity: node.id,
+            label: formatRowLabel(node),
+          };
+        }),
+    );
 
     let index = 0;
     for (const node of nodes) {
@@ -545,7 +572,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
       const pending = typeof namedValue === "boolean" ? namedValue : indexedValue;
 
       if (!widget) {
-        widget = createNodeModeToggleRowWidget(node, this, nodeKey);
+        widget = createNodeModeToggleRowWidget(node, this, nodeKey, plannedSlots.get(node));
         if (!widget) {
           continue;
         }
@@ -574,20 +601,22 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
       index++;
     }
 
-    while (this.widgets.length > index) {
-      this.removeWidget(index);
-      changed = true;
-    }
+    if (prune) {
+      while (this.widgets.length > index) {
+        this.removeWidget(index);
+        changed = true;
+      }
 
-    // Drop BOOLEAN input slots whose row is gone. This runs after the widgets are trimmed,
-    // so `inputSlot` no longer matches anything for a deleted row.
-    if (this.inputs) {
-      for (let i = this.inputs.length - 1; i >= 0; i--) {
-        const input = this.inputs[i] as any;
-        const isRowSlot = this.widgets.some((w) => (w as any).inputSlot === input);
-        if (!isRowSlot && input.type === "BOOLEAN") {
-          this.removeInput(i);
-          changed = true;
+      // Drop BOOLEAN input slots whose row is gone. This runs after the widgets are trimmed,
+      // so `inputSlot` no longer matches anything for a deleted row.
+      if (this.inputs) {
+        for (let i = this.inputs.length - 1; i >= 0; i--) {
+          const input = this.inputs[i] as any;
+          const isRowSlot = this.widgets.some((w) => (w as any).inputSlot === input);
+          if (!isRowSlot && input.type === "BOOLEAN") {
+            this.removeInput(i);
+            changed = true;
+          }
         }
       }
     }
@@ -600,8 +629,12 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     }
     this.pendingToggleValues = null;
     this.pendingToggleNamed = null;
-    // Rows may have been created (or rebuilt) after a promotion event fired; bind them now so
-    // loaded workflows reach their hosts without waiting for another interaction.
+    // Rows may have been created (or rebuilt) after the graph's own link pass ran, so this node's
+    // connection-suppressed flags were computed while `widgets` was still empty. Recompute them
+    // with the official method so linked rows collapse to plain sockets (no duplicate switch on
+    // the controller) and then repair host interface widget bindings that failed during load.
+    (this as any).updateComputedDisabled?.();
+    this.subgraphBridge.refreshHostBindings();
     this.subgraphBridge.bindRows();
     // Re-apply the Nodes 2.0 arrows; the classic canvas draws its own.
     scheduleControllerSync(this);

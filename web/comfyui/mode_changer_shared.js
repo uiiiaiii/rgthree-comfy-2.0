@@ -5,6 +5,81 @@ export const PROPERTY_SHOW_ALL_GRAPHS = "showAllGraphs";
 export const PROPERTY_SORT = "sort";
 export const PROPERTY_SORT_CUSTOM_ALPHA = "customSortAlphabet";
 export const PROPERTY_TOGGLE_RESTRICTION = "toggleRestriction";
+function slotLabelOf(slot) {
+    var _a;
+    var _b, _c;
+    return String((_c = (_b = slot === null || slot === void 0 ? void 0 : slot.label) !== null && _b !== void 0 ? _b : (_a = slot === null || slot === void 0 ? void 0 : slot.widget) === null || _a === void 0 ? void 0 : _a.name) !== null && _c !== void 0 ? _c : "");
+}
+function slotSuffixOf(slot) {
+    if (typeof (slot === null || slot === void 0 ? void 0 : slot.name) !== "string")
+        return "";
+    const index = slot.name.lastIndexOf(":");
+    return index >= 0 ? slot.name.slice(index + 1) : "";
+}
+export function planRowInputSlots(controller, rows) {
+    var _a, _b;
+    const widgets = (_a = controller === null || controller === void 0 ? void 0 : controller.widgets) !== null && _a !== void 0 ? _a : [];
+    const inputs = (_b = controller === null || controller === void 0 ? void 0 : controller.inputs) !== null && _b !== void 0 ? _b : [];
+    const slots = inputs.filter((slot) => (slot === null || slot === void 0 ? void 0 : slot.type) === "BOOLEAN" && !widgets.some((widget) => (widget === null || widget === void 0 ? void 0 : widget.inputSlot) === slot));
+    const result = new Map();
+    const claimed = new Set();
+    const assign = (row, slot) => {
+        claimed.add(slot);
+        result.set(row.target, slot);
+    };
+    const unmatchedRows = () => rows.filter((row) => !result.has(row.target));
+    const remainingSlots = () => slots.filter((slot) => !claimed.has(slot));
+    const matchesSuffix = (row, slot) => slotSuffixOf(slot) === String(row.identity);
+    const matchesLabel = (row, slot) => slotLabelOf(slot) === row.label;
+    for (const row of rows) {
+        const exact = slots.find((slot) => !claimed.has(slot) && slot.name === row.nodeKey);
+        if (exact) {
+            assign(row, exact);
+        }
+    }
+    const assignUnique = (matches) => {
+        let progress = true;
+        while (progress) {
+            progress = false;
+            for (const row of unmatchedRows()) {
+                const candidates = remainingSlots().filter((slot) => matches(row, slot));
+                if (candidates.length === 1) {
+                    assign(row, candidates[0]);
+                    progress = true;
+                }
+            }
+        }
+    };
+    const assignGroups = (rowKey, slotKey) => {
+        var _a;
+        const groups = new Map();
+        for (const row of unmatchedRows()) {
+            const key = rowKey(row);
+            const group = (_a = groups.get(key)) !== null && _a !== void 0 ? _a : { rows: [], slots: [] };
+            group.rows.push(row);
+            groups.set(key, group);
+        }
+        for (const slot of remainingSlots()) {
+            const group = groups.get(slotKey(slot));
+            if (group) {
+                group.slots.push(slot);
+            }
+        }
+        for (const group of groups.values()) {
+            const count = Math.min(group.rows.length, group.slots.length);
+            for (let i = 0; i < count; i++) {
+                assign(group.rows[i], group.slots[i]);
+            }
+        }
+    };
+    assignUnique((row, slot) => matchesSuffix(row, slot) && matchesLabel(row, slot));
+    assignGroups((row) => `${String(row.identity)}\u0000${row.label}`, (slot) => `${slotSuffixOf(slot)}\u0000${slotLabelOf(slot)}`);
+    assignUnique((row, slot) => matchesSuffix(row, slot));
+    assignGroups((row) => String(row.identity), (slot) => slotSuffixOf(slot));
+    assignUnique((row, slot) => matchesLabel(row, slot));
+    assignGroups((row) => row.label, (slot) => slotLabelOf(slot));
+    return result;
+}
 export function hookControllerProperties(node, watched, onChange) {
     const original = node.setProperty;
     if (typeof original !== "function" || node.__rgthreePropsHooked) {

@@ -60,7 +60,7 @@ export function isOnNavArrow(pos, nodeWidth, top, height) {
     const dy = pos[1] - centerY;
     return dx * dx + dy * dy <= NAV_ARROW.hitRadius * NAV_ARROW.hitRadius;
 }
-export function createNodeModeToggleRowWidget(targetNode, controller, nodeKey) {
+export function createNodeModeToggleRowWidget(targetNode, controller, nodeKey, reusableSlot) {
     var _a;
     var _b;
     const label = formatRowLabel(targetNode);
@@ -72,7 +72,7 @@ export function createNodeModeToggleRowWidget(targetNode, controller, nodeKey) {
     }
     widget.nodeKey = nodeKey;
     widget.targetNode = targetNode;
-    const slot = (_b = (_a = controller.inputs) === null || _a === void 0 ? void 0 : _a.find((input) => (input === null || input === void 0 ? void 0 : input.name) === nodeKey && (input === null || input === void 0 ? void 0 : input.type) === "BOOLEAN")) !== null && _b !== void 0 ? _b : controller.addInput(nodeKey, "BOOLEAN", { widget, label });
+    const slot = (_b = reusableSlot !== null && reusableSlot !== void 0 ? reusableSlot : (_a = controller.inputs) === null || _a === void 0 ? void 0 : _a.find((input) => (input === null || input === void 0 ? void 0 : input.name) === nodeKey && (input === null || input === void 0 ? void 0 : input.type) === "BOOLEAN")) !== null && _b !== void 0 ? _b : controller.addInput(nodeKey, "BOOLEAN", { widget, label });
     slot.widget = widget;
     slot.label = label;
     widget.inputSlot = slot !== null && slot !== void 0 ? slot : null;

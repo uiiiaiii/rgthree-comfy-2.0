@@ -23,6 +23,10 @@
 
 # 🗓️ 版本说明
 
+## 2.0.6
+
+- **禁用节点 / 忽略节点（Fast Muter / Fast Bypasser）、禁用框 / 忽略多框（Fast Groups Muter / Fast Groups Bypasser）**：子图（Subgraph）兼容性加强
+
 ## 2.0.5
 
 - 修复刷新页面时偶发插件加载失败、提示「缺失节点包」的问题
