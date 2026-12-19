@@ -1,3 +1,4 @@
+import { hasBoundInputWidget } from "./comfy_compat.js";
 export const PROPERTY_MATCH_COLORS = "matchColors";
 export const PROPERTY_MATCH_TITLE = "matchTitle";
 export const PROPERTY_SHOW_NAV = "showNav";
@@ -20,7 +21,14 @@ export function planRowInputSlots(controller, rows) {
     var _a, _b;
     const widgets = (_a = controller === null || controller === void 0 ? void 0 : controller.widgets) !== null && _a !== void 0 ? _a : [];
     const inputs = (_b = controller === null || controller === void 0 ? void 0 : controller.inputs) !== null && _b !== void 0 ? _b : [];
-    const slots = inputs.filter((slot) => (slot === null || slot === void 0 ? void 0 : slot.type) === "BOOLEAN" && !widgets.some((widget) => (widget === null || widget === void 0 ? void 0 : widget.inputSlot) === slot));
+    const slots = inputs.filter((slot) => {
+        if ((slot === null || slot === void 0 ? void 0 : slot.type) !== "BOOLEAN")
+            return false;
+        return !widgets.some((widget) => { var _a; return (widget === null || widget === void 0 ? void 0 : widget.inputSlot) === slot ||
+            (typeof controller.getSlotFromWidget === "function" &&
+                controller.getSlotFromWidget(widget) === slot) ||
+            ((_a = slot === null || slot === void 0 ? void 0 : slot.widget) === null || _a === void 0 ? void 0 : _a.name) === (widget === null || widget === void 0 ? void 0 : widget.name); });
+    });
     const result = new Map();
     const claimed = new Set();
     const assign = (row, slot) => {
@@ -78,7 +86,34 @@ export function planRowInputSlots(controller, rows) {
     assignGroups((row) => String(row.identity), (slot) => slotSuffixOf(slot));
     assignUnique((row, slot) => matchesLabel(row, slot));
     assignGroups((row) => row.label, (slot) => slotLabelOf(slot));
+    const remainingRows = unmatchedRows();
+    const freeSlots = remainingSlots();
+    for (let i = 0; i < Math.min(remainingRows.length, freeSlots.length); i++) {
+        assign(remainingRows[i], freeSlots[i]);
+    }
     return result;
+}
+export function bindRowInputSlot(controller, widget, label, reusableSlot, slotName) {
+    var _a, _b;
+    const inputs = (_a = controller.inputs) !== null && _a !== void 0 ? _a : [];
+    let slot = null;
+    if ((reusableSlot === null || reusableSlot === void 0 ? void 0 : reusableSlot.type) === "BOOLEAN") {
+        slot = reusableSlot;
+    }
+    if (!slot) {
+        slot = (_b = inputs.find((input) => { var _a; return (input === null || input === void 0 ? void 0 : input.type) === "BOOLEAN" && ((_a = input.widget) === null || _a === void 0 ? void 0 : _a.name) === widget.name && !hasBoundInputWidget(input); })) !== null && _b !== void 0 ? _b : null;
+    }
+    if (!slot) {
+        slot = controller.addInput(slotName !== null && slotName !== void 0 ? slotName : widget.name, "BOOLEAN", {
+            widget: { name: widget.name },
+            label,
+        });
+    }
+    else {
+        slot.label = label;
+        slot.widget = { name: widget.name };
+    }
+    return slot;
 }
 export function hookControllerProperties(node, watched, onChange) {
     const original = node.setProperty;

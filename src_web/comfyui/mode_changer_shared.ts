@@ -1,3 +1,4 @@
+import {hasBoundInputWidget} from "./comfy_compat.js";
 /**
  * Shared UI and rule helpers for the mode-changer controllers.
  *
@@ -35,22 +36,28 @@ function slotSuffixOf(slot: any): string {
 }
 
 /**
- * Pre-assigns existing BOOLEAN input slots to controller rows in two phases.
+ * Assigns restored BOOLEAN inputs to controller rows before the native rows are constructed.
  *
- * Official ComfyUI restores links by slot order and matches widgets by their stable names, so a
- * row must reuse its old slot object rather than append a replacement (the cleanup pass would
- * delete the linked original). Exact `<graphId>:<nodeId>` names are reserved for every row before
- * any fallback runs, so a fallback row can never steal another row's exact slot. Remaining rows
- * fall back to suffix + label, suffix, label, and finally order-based pairing inside an ambiguous
- * group (preserving the slot order links were serialized with). Slot names are never rewritten,
- * keeping the frontend's link realignment/pruning stable.
+ * Native widgets keep their own slot by stable identity. Only restored BOOLEAN inputs that the
+ * native widget binding did not claim are assigned below. Exact legacy node keys are reserved
+ * first; remaining rows use suffix + label, suffix, label, and finally save order. Saved slot names
+ * are never rewritten.
  */
 export function planRowInputSlots(controller: any, rows: RowSlotRequest[]): Map<any, any> {
   const widgets: any[] = controller?.widgets ?? [];
   const inputs: any[] = controller?.inputs ?? [];
-  const slots = inputs.filter(
-    (slot) => slot?.type === "BOOLEAN" && !widgets.some((widget) => widget?.inputSlot === slot),
-  );
+  // Never remap slots already owned by a native widget. Only restorations that failed native
+  // matching (legacy names or old promoted nodes) go through the explicit fallback below.
+  const slots = inputs.filter((slot) => {
+    if (slot?.type !== "BOOLEAN") return false;
+    return !widgets.some(
+      (widget) =>
+        widget?.inputSlot === slot ||
+        (typeof controller.getSlotFromWidget === "function" &&
+          controller.getSlotFromWidget(widget) === slot) ||
+        slot?.widget?.name === widget?.name,
+    );
+  });
   const result = new Map<any, any>();
   const claimed = new Set<any>();
 
@@ -64,7 +71,7 @@ export function planRowInputSlots(controller: any, rows: RowSlotRequest[]): Map<
     slotSuffixOf(slot) === String(row.identity);
   const matchesLabel = (row: RowSlotRequest, slot: any) => slotLabelOf(slot) === row.label;
 
-  // Phase 1: reserve every exact slot before any fuzzy matching.
+  // Reserve every exact legacy node key before fuzzy matching.
   for (const row of rows) {
     const exact = slots.find((slot) => !claimed.has(slot) && slot.name === row.nodeKey);
     if (exact) {
@@ -132,7 +139,52 @@ export function planRowInputSlots(controller: any, rows: RowSlotRequest[]): Map<
     (slot) => slotLabelOf(slot),
   );
 
+  // Last resort for old saves: the remaining restored sockets were written in row order.
+  // Native bindings were excluded above and rows with an existing widget are not in this plan.
+  // Only pair slots and rows that are still unclaimed, never stealing a native binding.
+  const remainingRows = unmatchedRows();
+  const freeSlots = remainingSlots();
+  for (let i = 0; i < Math.min(remainingRows.length, freeSlots.length); i++) {
+    assign(remainingRows[i]!, freeSlots[i]);
+  }
   return result;
+}
+
+/**
+ * Creates a native widget/input pairing. The native registry assigns the widget name; the BOOLEAN
+ * input is named and bound to that actual name. A restored legacy input keeps its saved slot name
+ * so links still resolve, while its widget locator follows the native widget name.
+ */
+export function bindRowInputSlot(
+  controller: any,
+  widget: any,
+  label: string,
+  reusableSlot?: any,
+  slotName?: string,
+): any {
+  const inputs: any[] = controller.inputs ?? [];
+  let slot: any = null;
+  if (reusableSlot?.type === "BOOLEAN") {
+    slot = reusableSlot;
+  }
+  if (!slot) {
+    slot =
+      inputs.find(
+        (input) =>
+          input?.type === "BOOLEAN" && input.widget?.name === widget.name && !hasBoundInputWidget(input),
+      ) ?? null;
+  }
+  if (!slot) {
+    // The slot name is the stable serialized target key; the native widget owns its display name.
+    slot = controller.addInput(slotName ?? widget.name, "BOOLEAN", {
+      widget: {name: widget.name},
+      label,
+    });
+  } else {
+    slot.label = label;
+    slot.widget = {name: widget.name};
+  }
+  return slot;
 }
 
 /** Wraps `setProperty` once so property-panel writes can refresh the controller immediately. */

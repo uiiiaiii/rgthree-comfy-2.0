@@ -23,6 +23,10 @@
 
 # 🗓️ 版本说明
 
+## 2.0.7
+
+- 优化与修复
+
 ## 2.0.6
 
 - **禁用节点 / 忽略节点（Fast Muter / Fast Bypasser）、禁用框 / 忽略多框（Fast Groups Muter / Fast Groups Bypasser）**：子图（Subgraph）兼容性加强

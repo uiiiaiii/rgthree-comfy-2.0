@@ -12,14 +12,24 @@ import {RgthreeBaseVirtualNode} from "./base_node.js";
 import {rgthree} from "./rgthree.js";
 import {NodeTypesString} from "./constants.js";
 import {SERVICE as FAST_GROUPS_SERVICE} from "./services/fast_groups_service.js";
-import { changeModeOfNodes, getGroupNodes, isDrivenByExternalLink } from "./utils.js";
+import {changeModeOfNodes, getGroupNodes, isDrivenByExternalLink} from "./utils.js";
 import {hitTestRowArrow, installRowArrowOverlay, isOnNavArrow} from "./node_mode_toggle_row.js";
 import {scheduleNavButton} from "./nav_button.js";
 import {scheduleControllerSync} from "./controller_sync.js";
 import {watchObjectProperty} from "./source_watch.js";
 import {MATCH_COLORS, SORT_VALUES, TOGGLE_RESTRICTIONS} from "./node_properties.js";
+import {NodeModeActionBridge} from "./node_mode_action_bridge.js";
 import {watchNodeMode} from "./mode_watch.js";
-import {SubgraphPromotionBridge} from "./subgraph_promoted_controls.js";
+import {
+  graphNodes,
+  inputBoundToWidget as inputBoundToRowCompat,
+  inputMatchesWidget,
+  measureUnmeasuredGraphNodes,
+  recomputeGroupMembers,
+  savedNamedWidgetValues,
+  setWidgetProperty,
+  syncInputWidgetLocator,
+} from "./comfy_compat.js";
 import {
   PROPERTY_MATCH_COLORS,
   PROPERTY_MATCH_TITLE,
@@ -33,6 +43,7 @@ import {
   hookControllerProperties,
   normalizeColorList,
   planRowInputSlots,
+  bindRowInputSlot,
   sortByProperty,
 } from "./mode_changer_shared.js";
 function getFastGroupKey(group: LGraphGroup) {
@@ -53,17 +64,35 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
   readonly modeOff: number = LiteGraph.NEVER;
 
 
-  // We don't need to serizalize since we'll just be checking group data on startup anyway
-  override serialize_widgets = false;
+  // Native widgets serialize their own row values; real group member modes stay authoritative.
+  override serialize_widgets = true;
 
   protected helpActions = "mute and unmute";
 
   /** Groups whose color/title changes should rebuild the filtered rows. */
   private groupSourceWatchers = new Map<LGraphGroup, () => void>();
 
-  private readonly subgraphBridge = new SubgraphPromotionBridge(
-    this,
-    (widget) => !!widget?.fastGroupKey,
+  /** Temporary load guard: configuration must not reinterpret the mode stored in the file. */
+  private restoringWorkflow = false;
+
+  /** One-time saved native row values for rows constructed after configure. Never live state. */
+  private savedRowValues: Record<string, boolean> | null = null;
+  private savedPositionalValues: boolean[] | null = null;
+
+  /** Official graph-lifecycle listener for nodes/groups added after load; removed on detach. */
+  private graphLifecycle: AbortController | null = null;
+
+  /**
+   * True between `onAdded` and the end of the synchronous configure pass that added this
+   * controller. Native graph loading adds a node before calling its `configure()` and adds
+   * groups only after every node is configured. Refreshing from `node:added` in that window
+   * would build rows from the previous root graph (for example during Convert to Subgraph)
+   * before native configure restores the saved slots.
+   */
+  private awaitingConfiguration = false;
+
+  readonly actionBridge = new NodeModeActionBridge(this, (widget) =>
+    widget?.fastGroupKey ? (value: boolean) => widget.doModeChange?.(value) : null,
   );
 
   static "@matchColors" = {
@@ -138,33 +167,59 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
   }
 
   override configure(info: any): void {
-    super.configure(info);
-    // Normalize older "no filter" spellings (`""`, `None`) to the explicit `none` value so both
-    // the classic properties panel and the Nodes 2.0 dialog show a single option.
-    const colors = String(this.properties?.[PROPERTY_MATCH_COLORS] ?? "").trim();
-    if (!colors || colors.toLowerCase() === "none") {
-      this.properties[PROPERTY_MATCH_COLORS] = "none";
+    this.restoringWorkflow = true;
+    try {
+      super.configure(info);
+      const colors = String(this.properties?.[PROPERTY_MATCH_COLORS] ?? "").trim();
+      if (!colors || colors.toLowerCase() === "none") {
+        this.properties[PROPERTY_MATCH_COLORS] = "none";
+      }
+      // Native configure could only restore widgets that already existed. Keep its saved row values
+      // until the native widget factory creates those rows, then reconcile with actual members.
+      this.savedRowValues = savedNamedWidgetValues(info);
+      this.savedPositionalValues = Array.isArray(info?.widgets_values)
+        ? info.widgets_values.filter((value: unknown) => typeof value === "boolean")
+        : null;
+      this.refreshWidgets(false);
+    } finally {
+      this.restoringWorkflow = false;
     }
-    // Same reasoning as the per-node controller: build before first paint, and again in a
-    // microtask so groups added later in the same synchronous load are picked up too.
-    // The synchronous pass must not prune: groups in the root graph are only added after
-    // subgraphs are configured, so pruning here would delete linked row slots.
-    this.refreshWidgets(false);
-    queueMicrotask(() => this.refreshWidgets());
   }
 
   override onAdded(graph: TLGraph): void {
+    this.awaitingConfiguration = true;
+    // Let native configure (if this add is part of a graph load or subgraph conversion) run
+    // first. Live additions have no configure call and simply refresh on this microtask.
+    queueMicrotask(() => {
+      this.awaitingConfiguration = false;
+      if (this.graph && !this.removed) this.refreshWidgets();
+    });
     FAST_GROUPS_SERVICE.addFastGroupNode(this);
-    this.subgraphBridge.hook(graph);
+    this.actionBridge.hook(graph);
+    this.graphLifecycle?.abort();
+    this.graphLifecycle = new AbortController();
+    const {signal} = this.graphLifecycle;
+    // Groups are configured after nodes in a workflow load. Refresh only when the official
+    // lifecycle says their membership is ready, not on a guessed timer or our own geometry pass.
+    graph.events.addEventListener("configured", () => {
+      if (this.graph && !this.removed && !this.awaitingConfiguration) this.refreshWidgets();
+    }, {signal});
+    graph.events.addEventListener("node:added", () => {
+      if (this.graph && !this.removed && !this.awaitingConfiguration) this.refreshWidgets();
+    }, {signal});
+    this.updateComputedDisabled();
+    this.actionBridge.bindRows();
   }
 
-  override onRemoved(): void {
-    for (const unwatch of this.groupSourceWatchers.values()) {
-      unwatch();
-    }
+  override onRemoved(graph?: any): void {
+    this.graphLifecycle?.abort();
+    this.graphLifecycle = null;
+    for (const unwatch of this.groupSourceWatchers.values()) unwatch();
     this.groupSourceWatchers.clear();
-    this.subgraphBridge.dispose();
+    for (const row of [...this.memberWatchers.keys()]) this.unwatchGroupMembers(row);
+    this.actionBridge.dispose();
     FAST_GROUPS_SERVICE.removeFastGroupNode(this);
+    super.onRemoved();
   }
 
   /**
@@ -180,20 +235,58 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
       }
     }
     for (const group of groups) {
-      if (this.groupSourceWatchers.has(group)) {
-        continue;
-      }
-      const unwatchColor = watchObjectProperty(group, "color", () => {
-        FAST_GROUPS_SERVICE.refreshNow();
-      });
-      const unwatchTitle = watchObjectProperty(group, "title", () => {
-        FAST_GROUPS_SERVICE.refreshNow();
-      });
+      if (this.groupSourceWatchers.has(group)) continue;
+      // Native LiteGraph groups use plain fields; ComfyUI's reactive group properties are
+      // accessors. Watch the source accessor first, falling back to the field setter.
+      const unwatchTitle = watchObjectProperty(group, "title", () => this.requestRefresh());
+      const unwatchColor = watchObjectProperty(group, "color", () => this.requestRefresh());
       this.groupSourceWatchers.set(group, () => {
-        unwatchColor();
         unwatchTitle();
+        unwatchColor();
       });
     }
+  }
+
+  private requestRefresh(): void {
+    if (this.graph && !this.restoringWorkflow) FAST_GROUPS_SERVICE.refreshNow();
+  }
+
+  /** Per-row watchers for the actual members; nothing is stored on the graph's group objects. */
+  private readonly memberWatchers = new Map<
+    FastGroupsToggleRowWidget,
+    Map<LGraphNode, () => void>
+  >();
+
+  /** Reconciles a native row from the current real members' modes, never the reverse. */
+  private syncRow(row: FastGroupsToggleRowWidget): void {
+    if (!row?.group || row.isDrivenByLink?.() || this.restoringWorkflow) return;
+    const active = getGroupNodes(row.group).some((member) => member.mode === this.modeOn);
+    if (Boolean(row.value) !== active) this.actionBridge.reflect(row, active);
+  }
+
+  watchGroupMembers(row: FastGroupsToggleRowWidget): void {
+    let watched = this.memberWatchers.get(row);
+    if (!watched) {
+      watched = new Map();
+      this.memberWatchers.set(row, watched);
+    }
+    const members = new Set(getGroupNodes(row.group));
+    for (const [member, off] of watched) {
+      if (members.has(member)) continue;
+      off();
+      watched.delete(member);
+    }
+    for (const member of members) {
+      if (watched.has(member)) continue;
+      watched.set(member as LGraphNode, watchNodeMode(member as LGraphNode, () => this.syncRow(row)));
+    }
+  }
+
+  unwatchGroupMembers(row: FastGroupsToggleRowWidget): void {
+    const watched = this.memberWatchers.get(row);
+    if (!watched) return;
+    for (const off of watched.values()) off();
+    this.memberWatchers.delete(row);
   }
 
   refreshWidgets(prune = true) {
@@ -211,6 +304,13 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
     }
 
     const root = (this.graph as any)?.rootGraph ?? app.graph;
+    // A workflow may store a controller before the groups it controls. Resolve the node from
+    // the live root graph while configuring; the instance's graph is attached after configure.
+    const controller = this.graph ? this : (root?.getNodeById?.(this.id) ?? this);
+    const ownGraph = (controller as any).graph ?? root;
+    // Fast Groups intentionally shows groups across the workflow: root groups plus groups in
+    // every subgraph definition. The controller's own graph is used only for the showAllGraphs
+    // filter and for measuring member geometry when a row belongs to another graph.
     let groups = [...FAST_GROUPS_SERVICE.getGroups(sort, root)];
     this.watchGroupSources(groups);
     // The service returns pre-sorted groups for alphanumeric and position; only the custom
@@ -231,112 +331,185 @@ export abstract class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
     );
     const matchTitle = this.getPropString(PROPERTY_MATCH_TITLE, '').trim();
     const showAllGraphs = this.properties?.[PROPERTY_SHOW_ALL_GRAPHS];
-    const currentGraph = app.canvas.getCurrentGraph() ?? this.graph ?? root;
     const visibleGroups = filterByTitleAndColor(
       groups,
       matchTitle,
       filterColors,
       (group) => group.title,
       (group) => group.color,
-    ).filter((group) => showAllGraphs || group.graph === currentGraph);
+    ).filter((group) => showAllGraphs || group.graph === ownGraph);
 
-    // Go over the groups
+    // Rows already attached to a widget keep that widget (including its native unique name).
+    // Only existing, still-unbound BOOLEAN inputs are candidates for restoring a legacy row.
+    const groupsNeedingRows = visibleGroups.filter((group) => {
+      const groupKey = getFastGroupKey(group);
+      return !controller.widgets.some((w: any) => w?.fastGroupKey === groupKey);
+    });
     const plannedSlots = planRowInputSlots(
-      this,
-      visibleGroups
-        .filter((group) => {
-          const groupKey = getFastGroupKey(group);
-          return !(this.widgets ?? []).some((w: any) => w?.fastGroupKey === groupKey);
-        })
-        .map((group) => ({
-          target: group,
-          nodeKey: getFastGroupKey(group),
-          identity: (group as any).id ?? group.title,
-          label: `Enable ${group.title}`,
-        })),
+      controller,
+      groupsNeedingRows.map((group) => ({
+        target: group,
+        nodeKey: getFastGroupKey(group),
+        identity: (group as any).id ?? group.title,
+        label: `Enable ${group.title}`,
+      })),
     );
+
+    // Native configure creates rows only for saved widget values, using the names stored with
+    // them. The stored widget name is the row's identity here. If the saved widget name carries
+    // an old key or a #1 suffix, match it to the real group by the native BOOLEAN input locator
+    // instead of creating a second row for the same group. This is how a stale saved row
+    // (Enable Group pointing at a removed group) is recovered without duplicating slots.
+    if (this.restoringWorkflow) {
+      for (const widget of [...(controller.widgets ?? [])]) {
+        if (!widget || widget.fastGroupKey) continue;
+        const input = (controller.inputs ?? []).find(
+          (candidate: any) => candidate?.type === "BOOLEAN" && this.inputMatchesRow(controller, candidate, widget),
+        );
+        const label = String(widget.label ?? widget.name ?? "");
+        const exact = groups.find((candidate) => getFastGroupKey(candidate) === label);
+        const byLabel = groups.find(
+          (candidate) => label === `Enable ${candidate.title}` || label === `启用 ${candidate.title}`,
+        );
+        const suffixNumber = /\(#\d+\)$/.exec(label)?.[1] ?? /#\d+$/.exec(label)?.[0];
+        const bySuffix = suffixNumber
+          ? groups.find((candidate) => `Enable ${candidate.title}${suffixNumber}` === label)
+          : undefined;
+        const byInputName = input
+          ? groups.find((candidate) => getFastGroupKey(candidate) === String(input.name ?? ""))
+          : undefined;
+        const group = exact ?? bySuffix ?? byLabel ?? byInputName;
+        if (!group) continue;
+        const key = getFastGroupKey(group);
+        widget.fastGroupKey = key;
+        widget.group = group;
+        widget.name = `Enable ${group.title}`;
+        if (input) {
+          if (!input.widget) input.widget = {name: widget.name};
+          input.widget.name = widget.name;
+          input.label = widget.label = `Enable ${group.title}`;
+        }
+      }
+    }
 
     let index = 0;
     for (const group of visibleGroups) {
       let isDirty = false;
       const widgetLabel = `Enable ${group.title}`;
       const groupKey = getFastGroupKey(group);
-      let widget = this.widgets.find(
-        (w) => (w as FastGroupsToggleRowWidget).fastGroupKey === groupKey,
+      let widget = controller.widgets.find(
+        (w: any) => w.fastGroupKey === groupKey,
       ) as FastGroupsToggleRowWidget;
       if (!widget) {
-        widget = createFastGroupsToggleRowWidget(group, this, groupKey, plannedSlots.get(group));
-        // Only the height changes when a row is added; see the node controller for why the
-        // width must be left to the user and the platform's persisted `size`.
-        const needed = this.computeSize();
-        this.setSize([this.size[0], Math.max(this.size[1], needed[1])]);
+        const saved = this.savedRowValues?.[widgetLabel];
+        const initialValue = typeof saved === "boolean" ? saved : this.savedPositionalValues?.[index];
+        widget = createFastGroupsToggleRowWidget(
+          group,
+          controller,
+          groupKey,
+          plannedSlots.get(group),
+          typeof initialValue === "boolean" ? initialValue : undefined,
+        );
+        if (!widget) continue;
+        const needed = controller.computeSize();
+        controller.setSize([controller.size[0], Math.max(controller.size[1], needed[1])]);
         isDirty = true;
       }
       widget.group = group;
-      if (widget.name != widgetLabel) {
+      // The group's stable identity is its graph id/key, not its title. Update the native widget
+      // name through its official setter (which moves the widget-store entry); the slot locator
+      // and saved link stay unchanged. Never write a second copy to the store.
+      if (widget.name !== widgetLabel) {
+        const boundInput = (controller.inputs ?? []).find((candidate: any) =>
+          inputMatchesWidget(candidate, widget),
+        );
         widget.name = widgetLabel;
-        isDirty = true;
-      }
-      if (
-        group.rgthree_hasAnyActiveNode != null &&
-        widget.value != group.rgthree_hasAnyActiveNode
-      ) {
-        // A linked row is driven by its upstream value, so mirroring the group's state
-        // into it would fight the link. Local rows keep tracking the group.
-        if (!widget.isDrivenByLink?.()) {
-          widget.value = group.rgthree_hasAnyActiveNode;
+        if (boundInput) {
+          // The slot name is the stable target key. Only refresh its native widget locator and
+          // visible label so native cleanup still finds the renamed row. Never overwrite a
+          // user-visible interface label (or the controller's own translated label) here.
+          boundInput.widget ??= {name: widget.name};
+          syncInputWidgetLocator(boundInput, widget);
+          if (!boundInput.label || /^[0-9a-f-]{36}:[^:]+$/i.test(String(boundInput.label))) {
+            boundInput.label = widgetLabel;
+          }
         }
         isDirty = true;
       }
-      if (this.widgets[index] !== widget) {
-        const oldIndex = this.widgets.findIndex((w) => w === widget);
-        this.widgets.splice(index, 0, this.widgets.splice(oldIndex, 1)[0]!);
-        isDirty = true;
+      if (widget.label !== widgetLabel) {
+        if (setWidgetProperty(widget, "label", widgetLabel)) isDirty = true;
+      }
+      // Official groups compute membership from the nodes' measured bounding rects. A subgraph
+      // definition is not drawn until the user enters it, so its freshly configured nodes have
+      // never been measured (boundingRect is still [0,0,0,0]) even though pos/size are restored.
+      // Measure those nodes through the platform layout hook before asking the group to recompute,
+      // otherwise a root-graph click on a promoted switch sees an empty group and does nothing.
+      const membershipGraph = (group as any).graph ?? controller.graph;
+      measureUnmeasuredGraphNodes(membershipGraph, controller);
+      recomputeGroupMembers(group);
+      // A group's title may change in place. Update native identity and rebuild watchers from
+      // the live official membership; saved values never override actual members after load.
+      controller.watchGroupMembers(widget);
+      if (widget.label !== widgetLabel) widget.label = widgetLabel;
+      this.actionBridge.bindRows();
+      if (!this.restoringWorkflow) controller.syncRow(widget);
+      if (controller.widgets[index] !== widget) {
+        const oldIndex = controller.widgets.findIndex((w: any) => w === widget);
+        controller.widgets.splice(index, 0, controller.widgets.splice(oldIndex, 1)[0]!);
       }
       // Native widgets repaint themselves; nothing to touch here.
       if (isDirty) {
-        this.setDirtyCanvas(true, false);
+        controller.setDirtyCanvas(true, false);
       }
       index++;
     }
 
-    if (prune) {
+    // While a subgraph definition is being configured its parent host does not exist yet. The
+    // configure pass is guarded by restoringWorkflow; once the workflow is live, a controller
+    // inside a subgraph must prune removed groups just like a root-graph controller.
+    if (prune && !this.restoringWorkflow) {
+      this.savedRowValues = null;
+      this.savedPositionalValues = null;
       // Remove everything past the rows we just kept. `index` must not advance here:
       // each removal shifts the array left, so a post-increment would skip entries.
-      while ((this.widgets || [])[index]) {
-        this.removeWidget(index);
+      while (controller.widgets[index]) {
+        controller.removeWidget(index);
       }
 
-      // Drop BOOLEAN slots whose row is gone, mirroring the per-node controller. A slot restored by
-      // configure() would otherwise outlive its row and keep a promoted input attached to a switch
-      // that no longer exists.
-      if (this.inputs) {
-        for (let i = this.inputs.length - 1; i >= 0; i--) {
-          const input = this.inputs[i] as any;
-          const isRowSlot = (this.widgets ?? []).some((w: any) => w.inputSlot === input);
-          if (!isRowSlot && input.type === "BOOLEAN") {
-            this.removeInput(i);
-          }
+      // A remaining unbound BOOLEAN input no longer belongs to any row.
+      for (let i = controller.inputs.length - 1; i >= 0; i--) {
+        const input = controller.inputs[i] as any;
+        if (input.type === "BOOLEAN" && !this.inputBoundToRow(controller, input)) {
+          controller.removeInput(i);
         }
       }
     }
 
-    // Re-apply the Nodes 2.0 arrows; the classic canvas draws its own.
-    // Rows built after the graph's link pass still need their official connection-suppressed state
-    // recomputed, then any host interface bindings repaired.
-    (this as any).updateComputedDisabled?.();
-    this.subgraphBridge.refreshHostBindings();
-    this.subgraphBridge.bindRows();
-    scheduleControllerSync(this);
+    // Official widgets supply the linked-row presentation; renew only the action entry points.
+    controller.updateComputedDisabled();
+    this.actionBridge.bindRows();
+    scheduleControllerSync(controller);
   }
 
-  /**
-   * Mirrors a row's value into its promoted hosts after the group's state changed from inside.
-   * Called from the row and from the group-member watcher, so a manually muted or bypassed
-   * member is reflected on the subgraph node and its IO panel as well.
-   */
-  syncPromotedWidgetsFromSource(sourceWidget: any): void {
-    this.subgraphBridge.syncFromRow(sourceWidget);
+  private inputMatchesRow(controller: BaseFastGroupsModeChanger, input: any, row: any): boolean {
+    return (
+      inputMatchesWidget(input, row) ||
+      (!!row?.fastGroupKey && input?.name === row.fastGroupKey)
+    );
+  }
+
+  private inputBoundToRow(controller: BaseFastGroupsModeChanger, input: any): boolean {
+    return controller.widgets.some((row: any) => inputBoundToRowCompat(input, row));
+  }
+
+  override removeWidget(widget: any): void {
+    const row = typeof widget === "number" ? this.widgets[widget] : widget;
+    if (row) this.unwatchGroupMembers(row);
+    if (row && typeof (globalThis as any).LGraphNode?.prototype?.removeWidget === "function") {
+      (globalThis as any).LGraphNode.prototype.removeWidget.call(this, row);
+    } else {
+      super.removeWidget(widget);
+    }
   }
 
   /**
@@ -542,154 +715,68 @@ function createFastGroupsToggleRowWidget(
   node: BaseFastGroupsModeChanger,
   fastGroupKey: string,
   reusableSlot?: any,
-): FastGroupsToggleRowWidget {  // Native `toggle` widget: ComfyUI's own BooleanWidget draws it, and pairing it with a
-  // BOOLEAN input slot makes the switch a real socket — linkable, and promotable to a
-  // subgraph parameter. A hand-built DOM row can do neither.
+  savedValue?: boolean,
+  savedName?: string,
+): FastGroupsToggleRowWidget {
   const label = `Enable ${group.title}`;
-
   const widget: any = node.addWidget(
     "toggle",
-    label,
-    group.rgthree_hasAnyActiveNode ?? false,
-    (value: boolean) => {
-      // User click only; programmatic writes set `.value` directly.
-      widget.doModeChange(value);
-    },
-    // Mirrors ComfyUI's own `useBooleanWidget`: no label_on/label_off, so each renderer
-    // draws its native appearance.
-    {serialize: false},
+    savedName ?? label,
+    // The saved view seeds the native widget only while it is created; actual members win after load.
+    typeof savedValue === "boolean"
+      ? savedValue
+      : getGroupNodes(group).some((member) => member.mode === node.modeOn),
+    (value: boolean) => widget.doModeChange(value),
+    {serialize: true},
   );
-
-  if (!widget) {
-    return null;
-  }
+  if (!widget || !node.widgets.includes(widget) || widget.type !== "toggle") return null;
+  if (savedName && widget.label !== label) widget.label = label;
 
   widget.fastGroupKey = fastGroupKey;
   widget.group = group;
-  // Reuse the slot restored by configure(), exactly like the per-node controller. A promoted
-  // subgraph input stays attached to that original slot, so appending a duplicate would leave
-  // the host switch bound to a row the platform no longer sees. The controller pre-assigns the
-  // restored slots; keep the exact-name lookup as fallback for direct callers.
-  const slot =
-    reusableSlot ??
-    node.inputs?.find(
-      (input: any) => input?.name === fastGroupKey && input?.type === "BOOLEAN",
-    ) ??
-    node.addInput(fastGroupKey, "BOOLEAN", {widget, label});
-  if (slot) {
-    slot.widget = widget;
-    slot.label = label;
-  }
-  widget.inputSlot = slot ?? null;
-
-  /**
-   * Applies this row's state to every node in the group, honouring the toggle
-   * restriction property. Shared by the click handler and the controller's bulk actions.
-   */
+  // The native input is the switch's real socket. Promoted subgraph inputs reuse this same slot.
+  bindRowInputSlot(node, widget, label, reusableSlot, fastGroupKey);
+  widget.jumpToTarget = () => jumpToGroup(node, group);
+  widget.isDrivenByLink = () => {
+    const input = (node.inputs ?? []).find(
+      (candidate: any) => candidate?.type === "BOOLEAN" && candidate?.widget?.name === widget.name,
+    );
+    return !!input && isDrivenByExternalLink(node as unknown as LGraphNode, input);
+  };
   widget.doModeChange = (force?: boolean, skipOtherNodeCheck?: boolean) => {
-    widget.group.recomputeInsideNodes();
-    const hasAnyActiveNodes = getGroupNodes(widget.group).some(
-      (n) => n.mode === LiteGraph.ALWAYS,
-    );
-    let newValue = force != null ? force : !hasAnyActiveNodes;
+    // Ask the official group model to refresh its membership from the current canvas geometry.
+    recomputeGroupMembers(group);
+    const members = getGroupNodes(group);
+    node.watchGroupMembers(widget);
+    const hasAnyActiveNodes = members.some((member) => member.mode === node.modeOn);
+    let newValue = force != null ? Boolean(force) : !hasAnyActiveNodes;
     newValue = applyToggleRestriction(node, widget, newValue, skipOtherNodeCheck);
-    changeModeOfNodes(
-      getGroupNodes(widget.group),
-      newValue ? node.modeOn : node.modeOff,
-    );
-    widget.group.rgthree_hasAnyActiveNode = newValue;
-    // Native row; it repaints itself.
-    widget.value = newValue;
-    // Keep a promoted host / IO panel value in step even when the group was empty and no member
-    // mode change fired the watcher.
-    node.syncPromotedWidgetsFromSource?.(widget);
+    // An empty group cannot turn anything on.
+    if (!members.length) newValue = false;
+    changeModeOfNodes(members, newValue ? node.modeOn : node.modeOff);
+    // The real member modes are authoritative, including an empty group or a restriction.
+    node.actionBridge.reflect(widget, members.some((member) => member.mode === node.modeOn));
   };
 
-  /** True when a link drives this switch instead of the user. */
-  widget.isDrivenByLink = () => isDrivenByExternalLink(node, widget.inputSlot);
-
-  /**
-   * Centres the canvas on the group this row controls.
-   *
-   * A row stands for a whole group rather than one node, so there is no single node to jump
-   * to; centring on the group's bounding box is the equivalent move.
-   */
-  widget.jumpToTarget = () => jumpToGroup(node, widget.group as LGraphGroup);
-
-  /**
-   * Routes a click on the arrow to the jump, instead of toggling the switch.
-   *
-   * `onPointerDown` is the only hook the platform consults before it hands the event to the
-   * widget's own `onClick`. `mouse` looks like the natural fit but is unreachable here: the
-   * platform only falls back to it when `toConcreteWidget` finds no implementation, and a
-   * `toggle` always maps to `BooleanWidget`, so that branch never runs for a native row.
-   *
-   * Returning `true` claims the event, which is what stops the switch from also toggling.
-   */
-  // Nodes 2.0 renders rows as DOM and needs an element arrow; the classic canvas paints its own.
   scheduleNavButton(node, widget, () => !!node.properties?.[PROPERTY_SHOW_NAV]);
-
-  /**
-   * Mirrors mode changes made outside this switch back onto the row.
-   *
-   * A row stands for a whole group, so every member is watched and the row follows the group's
-   * aggregate state: on when any member is active, matching what the switch itself sets.
-   */
-  const syncFromGroup = () => {
-    const active = getGroupNodes(group).some((n) => n.mode === node.modeOn);
-    group.rgthree_hasAnyActiveNode = active;
-    if (widget.value === active) {
-      return;
-    }
-    widget.value = active;
-    // A member was muted/bypassed/restored outside this row; mirror the aggregate onto any
-    // promoted host so the subgraph node and IO panel do not keep a stale switch.
-    node.syncPromotedWidgetsFromSource?.(widget);
-    scheduleControllerSync(node);
-  };
-  const unwatchMembers: Array<() => void> = [];
-  widget.watchGroupMembers = () => {
-    for (const member of getGroupNodes(group)) {
-      unwatchMembers.push(watchNodeMode(member, syncFromGroup));
-    }
-  };
-  widget.watchGroupMembers();
-
-  // A group can disappear from the graph, which removes its row. Drop the member watchers with
-  // it; otherwise every listener keeps firing for a row that is no longer on the canvas.
   const previousOnRemove = widget.onRemove;
   widget.onRemove = () => {
-    for (const off of unwatchMembers.splice(0)) {
-      off();
-    }
+    node.unwatchGroupMembers(widget);
     previousOnRemove?.call(widget);
   };
 
   widget.onPointerDown = (pointer: any, host: any, canvas: any): boolean => {
-    if (!node.properties?.[PROPERTY_SHOW_NAV]) {
-      return false;
-    }
-
+    if (!node.properties?.[PROPERTY_SHOW_NAV]) return false;
     const graphMouse = canvas?.graph_mouse;
-    if (!Array.isArray(graphMouse) || graphMouse.length < 2) {
-      return false;
-    }
-
+    if (!Array.isArray(graphMouse) || graphMouse.length < 2) return false;
     const nodePos = host?.pos ?? [0, 0];
-    const pos: [number, number] = [
-      graphMouse[0] - nodePos[0],
-      graphMouse[1] - nodePos[1],
-    ];
+    const pos: [number, number] = [graphMouse[0] - nodePos[0], graphMouse[1] - nodePos[1]];
     const width = host?.size?.[0] ?? node.size[0];
     const height = (globalThis as any).LiteGraph?.NODE_WIDGET_HEIGHT ?? 20;
-
-    if (!isOnNavArrow(pos, width, widget.last_y ?? 0, height)) {
-      return false;
-    }
+    if (!isOnNavArrow(pos, width, widget.last_y ?? 0, height)) return false;
     widget.jumpToTarget();
     return true;
   };
-
   return widget;
 }
 

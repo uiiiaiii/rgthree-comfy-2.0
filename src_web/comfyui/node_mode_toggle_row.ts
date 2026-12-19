@@ -1,6 +1,6 @@
 import type {LGraphNode} from "@comfyorg/frontend";
-import {applyToggleRestriction} from "./mode_changer_shared.js";
-import {isDrivenByExternalLink, changeModeOfNodes} from "./utils.js";
+import {applyToggleRestriction, bindRowInputSlot} from "./mode_changer_shared.js";
+import {changeModeOfNodes} from "./utils.js";
 import {scheduleNavButton} from "./nav_button.js";
 import {scheduleControllerSync} from "./controller_sync.js";
 import {watchNodeMode} from "./mode_watch.js";
@@ -132,26 +132,27 @@ export function isOnNavArrow(pos: [number, number], nodeWidth: number, top: numb
  * can be driven by a link, promoted to a subgraph parameter, and serialised like any other
  * input — none of which a custom DOM widget can do.
  *
- * The input slot is named after `nodeKey` (`<graphId>:<nodeId>`) because that is the only
- * stable identity a controlled node has: titles change, ids do not. The readable label is
- * carried on `label` so the node still shows "Enable <title>".
+ * Widget names are owned by the native widget registry, which makes repeated labels unique.
+ * The input slot uses that actual widget name; the readable label lives on `label`.
  */
 export function createNodeModeToggleRowWidget(
   targetNode: LGraphNode,
   controller: any,
   nodeKey: string,
   reusableSlot?: any,
+  savedValue?: boolean,
+  savedName?: string,
 ): NodeModeToggleRowWidget {
-  // The platform's BooleanWidget draws the name beside the switch, so it only gets the
-  // leftover width. A bare title is not enough either: several nodes often share a title
-  // (many "切换" in one graph), which makes the rows indistinguishable. Node id is unique
-  // within its graph, so append it — short, stable, and enough to tell rows apart.
+  // The label is display text. The native widget owns its name. Do not rename it on refresh:
+  // saved values and promoted inputs are keyed by that name.
   const label = formatRowLabel(targetNode);
 
   const widget: any = controller.addWidget(
     "toggle",
-    label,
-    targetNode.mode === controller.modeOn,
+    savedName ?? label,
+    // Native addWidget creates the official widget state. Saved values are only initial seeds for
+    // rows that did not exist during configure; once loaded, the target's real mode is authoritative.
+    typeof savedValue === "boolean" ? savedValue : targetNode.mode === controller.modeOn,
     (value: boolean) => {
       // User click only; programmatic writes set `.value` directly. Routed through
       // `doModeChange` so the toggle restriction is applied on a click too — calling
@@ -167,39 +168,33 @@ export function createNodeModeToggleRowWidget(
   if (!widget) {
     return null;
   }
+  // Never adopt a refused or already existing widget object. The native registry owns names;
+  // the next pass finds this row by its actual name.
+  if (!controller.widgets.includes(widget) || widget.type !== "toggle") {
+    return null;
+  }
+  // Native widget names are unique within a node. A reloaded boundary row keeps the saved native
+  // name supplied by the factory; the readable label is presentation only.
+  if (savedName && widget.label !== label) widget.label = label;
 
   widget.nodeKey = nodeKey;
   widget.targetNode = targetNode;
 
-  // The socket. `widget` links the slot to this toggle so the platform keeps the two in
-  // sync and recognises the pair as one input. The controller pre-assigns restored slots before
-  // this factory runs; fall back to the exact serialized slot name for direct callers, and only
-  // append a replacement when there is genuinely no slot to reuse. Slot names are left untouched
-  // so frontend link realignment and pruning stay consistent.
-  const slot =
-    reusableSlot ??
-    controller.inputs?.find(
-      (input: any) => input?.name === nodeKey && input?.type === "BOOLEAN",
-    ) ??
-    controller.addInput(nodeKey, "BOOLEAN", {widget, label});
-  slot.widget = widget;
-  slot.label = label;
-  widget.inputSlot = slot ?? null;
+  // Bind the input to the name the native widget actually received (duplicate labels get a
+  // numeric suffix). A restored legacy slot keeps its saved name and receives the new locator.
+  const slot = bindRowInputSlot(controller, widget, label, reusableSlot, nodeKey);
 
-  /**
-   * Applies a mode to the controlled node and reflects it on the widget.
-   * Shared by the click handler and the controller's bulk actions.
-   */
+  /** Applies a mode to the controlled node and reflects its actual state on the native view. */
   widget.doModeChange = (force?: boolean, skipOtherNodeCheck?: boolean) => {
-    let turnOn = force != null ? force : !widget.value;
+    let turnOn = force != null ? Boolean(force) : !Boolean(widget.value);
     turnOn = applyToggleRestriction(controller, widget, turnOn, skipOtherNodeCheck);
     changeModeOfNodes(targetNode, turnOn ? controller.modeOn : controller.modeOff);
-    // The row is a native widget, so it repaints itself; the canvas needs no nudge here.
-    widget.value = turnOn;
+    // The target's real mode is authoritative, including when a restriction blocks a toggle.
+    controller.actionBridge?.reflect(widget, targetNode.mode === controller.modeOn);
   };
 
   /** True when a link is driving this switch instead of the user. */
-  widget.isDrivenByLink = () => isDrivenByExternalLink(controller, widget.inputSlot);
+  widget.isDrivenByLink = () => controller.rowIsExternallyLinked(widget);
 
   /**
    * Centres the canvas on the node this row controls.
@@ -229,11 +224,7 @@ export function createNodeModeToggleRowWidget(
    * node look enabled here.
    */
   const unwatchMode = watchNodeMode(targetNode, () => {
-    const shouldBeOn = targetNode.mode === controller.modeOn;
-    if (widget.value !== shouldBeOn) {
-      widget.value = shouldBeOn;
-    }
-    controller.syncPromotedWidgetsFromSource?.(widget);
+    controller.actionBridge?.reflect(widget, targetNode.mode === controller.modeOn);
     scheduleControllerSync(controller);
   });
   const previousOnRemove = widget.onRemove;

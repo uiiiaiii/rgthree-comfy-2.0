@@ -37,7 +37,20 @@ export function watchGraphChanges(graph: any, listener: () => void): () => void 
     };
     entry = {original, wrapped, listeners};
     graphChangeEntries.set(graph, entry);
-    graph.change = wrapped;
+    try {
+      graph.change = wrapped;
+      if (graph.change !== wrapped) {
+        // A frontend build may ignore assignment to graph.change; do not register a dead hook.
+        graphChangeEntries.delete(graph);
+        return () => {};
+      }
+    } catch (e) {
+      // A frontend build that makes graph.change read-only still works without this hook;
+      // the official graphChanged event and explicit refresh paths remain active.
+      graphChangeEntries.delete(graph);
+      console.error(e);
+      return () => {};
+    }
   }
   entry.listeners.add(listener);
   return () => {
@@ -45,7 +58,11 @@ export function watchGraphChanges(graph: any, listener: () => void): () => void 
     if (!current) return;
     current.listeners.delete(listener);
     if (!current.listeners.size && graph.change === current.wrapped) {
-      graph.change = current.original;
+      try {
+        graph.change = current.original;
+      } catch {
+        // Leave the platform wrapper in place if this build no longer permits assignment.
+      }
       graphChangeEntries.delete(graph);
     }
   };

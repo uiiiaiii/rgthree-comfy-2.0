@@ -21,7 +21,18 @@ export function watchGraphChanges(graph, listener) {
         };
         entry = { original, wrapped, listeners };
         graphChangeEntries.set(graph, entry);
-        graph.change = wrapped;
+        try {
+            graph.change = wrapped;
+            if (graph.change !== wrapped) {
+                graphChangeEntries.delete(graph);
+                return () => { };
+            }
+        }
+        catch (e) {
+            graphChangeEntries.delete(graph);
+            console.error(e);
+            return () => { };
+        }
     }
     entry.listeners.add(listener);
     return () => {
@@ -30,7 +41,11 @@ export function watchGraphChanges(graph, listener) {
             return;
         current.listeners.delete(listener);
         if (!current.listeners.size && graph.change === current.wrapped) {
-            graph.change = current.original;
+            try {
+                graph.change = current.original;
+            }
+            catch {
+            }
             graphChangeEntries.delete(graph);
         }
     };

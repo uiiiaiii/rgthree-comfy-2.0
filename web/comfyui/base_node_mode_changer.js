@@ -3,12 +3,12 @@ import { BaseAnyInputConnectedNode } from "./base_any_input_connected_node.js";
 import { createNodeModeToggleRowWidget, formatRowLabel, hitTestRowArrow, installRowArrowOverlay, } from "./node_mode_toggle_row.js";
 import { scheduleControllerSync } from "./controller_sync.js";
 import { watchObjectProperty } from "./source_watch.js";
+import { inputWidgetFor, savedNamedWidgetValues } from "./comfy_compat.js";
 import { MATCH_COLORS, SORT_VALUES, TOGGLE_RESTRICTIONS } from "./node_properties.js";
 import { PROPERTY_MATCH_COLORS, PROPERTY_MATCH_TITLE, PROPERTY_SHOW_ALL_GRAPHS, PROPERTY_SHOW_NAV, PROPERTY_SORT, PROPERTY_SORT_CUSTOM_ALPHA, PROPERTY_TOGGLE_RESTRICTION, filterByTitleAndColor, hookControllerProperties, normalizeColorList, planRowInputSlots, sortByProperty, } from "./mode_changer_shared.js";
-import { PassThroughFollowing, SUBGRAPH_INPUT_ID, getConnectedInputNodesAndFilterPassThroughs, resolveSubgraphInputSource, } from "./utils.js";
+import { PassThroughFollowing, SUBGRAPH_INPUT_ID, getConnectedInputNodesAndFilterPassThroughs, isDrivenByExternalLink, resolveSubgraphInputSource, } from "./utils.js";
 import { NodeTypesString } from "./constants.js";
-import { SubgraphPromotionBridge } from "./subgraph_promoted_controls.js";
-import { rgthree } from "./rgthree.js";
+import { NodeModeActionBridge } from "./node_mode_action_bridge.js";
 import { SERVICE as NODE_MODE_CHANGER_SERVICE } from "./services/node_mode_changer_service.js";
 import { wait } from "../../rgthree/common/shared_utils.js";
 import { showWarning } from "../../rgthree/common/toast.js";
@@ -17,7 +17,7 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         const enabled = [];
         for (const widget of this.widgets || []) {
             const target = widget.targetNode;
-            if (widget.value === true && target)
+            if (widget.nodeKey && Boolean(widget.value) && target)
                 enabled.push(target);
         }
         return enabled;
@@ -26,123 +26,67 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         const enabled = this.getEnabledTargets();
         return enabled.length === 1 ? enabled[0] : null;
     }
-    redirectOutputLinks() {
-        var _a, _b;
-        var _c, _d, _e;
-        const restores = [];
-        const active = this.getActiveTarget();
-        if (!active)
-            return restores;
-        const previousMode = active.mode;
-        if (previousMode === 2 || previousMode === 4) {
-            active.mode = this.modeOn;
-            restores.push(() => {
-                active.mode = previousMode;
-            });
-        }
-        const graph = (_c = this.graph) !== null && _c !== void 0 ? _c : app.graph;
-        const resolveOrigin = (type) => {
-            var _a, _b;
-            var _c, _d, _e, _f, _g, _h, _j, _k, _l;
-            const activeId = active.id;
-            const candidates = [];
-            for (const input of this.inputs || []) {
-                const linkId = input === null || input === void 0 ? void 0 : input.link;
-                if (linkId == null)
-                    continue;
-                const link = (_d = (_c = (_a = graph === null || graph === void 0 ? void 0 : graph.getLink) === null || _a === void 0 ? void 0 : _a.call(graph, linkId)) !== null && _c !== void 0 ? _c : (_b = graph === null || graph === void 0 ? void 0 : graph._links) === null || _b === void 0 ? void 0 : _b[linkId]) !== null && _d !== void 0 ? _d : null;
-                if (!link)
-                    continue;
-                const originId = (_e = link.origin_id) !== null && _e !== void 0 ? _e : link.originNodeId;
-                if (String(originId) === String(activeId)) {
-                    candidates.push(link);
-                    continue;
-                }
-                if (String(originId) === SUBGRAPH_INPUT_ID) {
-                    const resolved = resolveSubgraphInputSource((graph !== null && graph !== void 0 ? graph : app.graph), Number((_g = (_f = link.origin_slot) !== null && _f !== void 0 ? _f : link.originSlot) !== null && _g !== void 0 ? _g : 0));
-                    if (resolved.some((n) => String(n.id) === String(activeId))) {
-                        candidates.push(link);
-                    }
-                }
-            }
-            if (!candidates.length)
-                return null;
-            const wanted = type == null || type === "*" ? null : type;
-            const exact = (_j = (wanted
-                ? (_h = candidates.find((l) => l.type === wanted)) !== null && _h !== void 0 ? _h : candidates.find((l) => l.type === "*") : candidates[0])) !== null && _j !== void 0 ? _j : candidates[0];
-            if (!exact)
-                return null;
-            const slot = (_k = exact.origin_slot) !== null && _k !== void 0 ? _k : exact.originSlot;
-            if (slot == null)
-                return null;
-            return { id: (_l = exact.origin_id) !== null && _l !== void 0 ? _l : exact.originNodeId, slot: Number(slot) };
-        };
-        for (const output of this.outputs || []) {
-            const links = output === null || output === void 0 ? void 0 : output.links;
-            if (!Array.isArray(links))
-                continue;
-            for (const linkId of links) {
-                const link = (_e = (_d = (_a = graph === null || graph === void 0 ? void 0 : graph.getLink) === null || _a === void 0 ? void 0 : _a.call(graph, linkId)) !== null && _d !== void 0 ? _d : (_b = graph === null || graph === void 0 ? void 0 : graph._links) === null || _b === void 0 ? void 0 : _b[linkId]) !== null && _e !== void 0 ? _e : null;
-                if (!link)
-                    continue;
-                const origin = resolveOrigin(link.type);
-                if (!origin)
-                    continue;
-                const hadOriginId = link.origin_id;
-                const hadOriginSlot = link.origin_slot;
-                const hadOriginNodeId = link.originNodeId;
-                const hadOriginSlotRef = link.originSlot;
-                link.origin_id = origin.id;
-                link.origin_slot = origin.slot;
-                try {
-                    if (hadOriginNodeId !== undefined)
-                        link.originNodeId = origin.id;
-                    if (hadOriginSlotRef !== undefined)
-                        link.originSlot = origin.slot;
-                }
-                catch {
-                }
-                restores.push(() => {
-                    link.origin_id = hadOriginId;
-                    link.origin_slot = hadOriginSlot;
-                    try {
-                        if (hadOriginNodeId !== undefined)
-                            link.originNodeId = hadOriginNodeId;
-                        if (hadOriginSlotRef !== undefined)
-                            link.originSlot = hadOriginSlotRef;
-                    }
-                    catch {
-                    }
-                });
-            }
-        }
-        return restores;
+    rowIsExternallyLinked(widget) {
+        return isDrivenByExternalLink(this, this.slotForWidget(widget));
     }
-    beginPromptRedirect() {
+    slotForWidget(widget) {
         var _a;
-        if ((_a = this.__rgthreePromptRestores) === null || _a === void 0 ? void 0 : _a.length)
-            return;
-        try {
-            this.__rgthreePromptRestores = this.redirectOutputLinks();
+        return ((_a = this.inputs) !== null && _a !== void 0 ? _a : []).find((input) => { var _a; return (input === null || input === void 0 ? void 0 : input.type) === "BOOLEAN" && ((_a = input === null || input === void 0 ? void 0 : input.widget) === null || _a === void 0 ? void 0 : _a.name) === (widget === null || widget === void 0 ? void 0 : widget.name); });
+    }
+    removeWidget(widget) {
+        var _a, _b;
+        const row = typeof widget === "number" ? this.widgets[widget] : widget;
+        if (row && typeof ((_b = (_a = globalThis.LGraphNode) === null || _a === void 0 ? void 0 : _a.prototype) === null || _b === void 0 ? void 0 : _b.removeWidget) === "function") {
+            globalThis.LGraphNode.prototype.removeWidget.call(this, row);
         }
-        catch (e) {
-            console.error(e);
-            this.__rgthreePromptRestores = [];
+        else {
+            super.removeWidget(widget);
         }
     }
-    endPromptRedirect() {
-        const restores = this.__rgthreePromptRestores;
-        this.__rgthreePromptRestores = null;
-        if (!(restores === null || restores === void 0 ? void 0 : restores.length))
-            return;
-        for (const restore of restores) {
-            try {
-                restore();
+    resolveVirtualOutput(outputSlot) {
+        var _a, _b, _c, _d, _e;
+        var _f, _g, _h, _j, _k;
+        const target = this.getActiveTarget();
+        const graph = this.graph;
+        if (!target || !graph)
+            return undefined;
+        const outgoingTypes = [...((_f = (_b = (_a = graph.links) === null || _a === void 0 ? void 0 : _a.values) === null || _b === void 0 ? void 0 : _b.call(_a)) !== null && _f !== void 0 ? _f : [])]
+            .filter((link) => String(link.origin_id) === String(this.id) && Number(link.origin_slot) === Number(outputSlot))
+            .map((link) => link.type)
+            .filter((type) => type != null);
+        const wanted = outgoingTypes.find((type) => type !== "*");
+        const candidates = [];
+        for (const input of (_g = this.inputs) !== null && _g !== void 0 ? _g : []) {
+            if ((input === null || input === void 0 ? void 0 : input.link) == null)
+                continue;
+            const link = (_c = graph.getLink) === null || _c === void 0 ? void 0 : _c.call(graph, input.link);
+            if (!link || link.origin_slot == null)
+                continue;
+            let originId = link.origin_id;
+            let originSlot = Number(link.origin_slot);
+            if (String(originId) === SUBGRAPH_INPUT_ID) {
+                const resolved = resolveSubgraphInputSource(graph, originSlot);
+                const source = resolved.find((node) => String(node.id) === String(target.id));
+                if (!source)
+                    continue;
+                const upstreamLink = [...((_h = (_e = (_d = graph.links) === null || _d === void 0 ? void 0 : _d.values) === null || _e === void 0 ? void 0 : _e.call(_d)) !== null && _h !== void 0 ? _h : [])].find((candidate) => String(candidate.target_id) === String(target.id) &&
+                    String(candidate.origin_id) !== SUBGRAPH_INPUT_ID &&
+                    (candidate.target_slot === originSlot || candidate.type === link.type));
+                if (!upstreamLink || upstreamLink.origin_slot == null)
+                    continue;
+                originId = upstreamLink.origin_id;
+                originSlot = Number(upstreamLink.origin_slot);
             }
-            catch (e) {
-                console.error(e);
-            }
+            if (String(originId) !== String(target.id))
+                continue;
+            candidates.push({ type: link.type, slot: originSlot });
         }
+        if (!candidates.length)
+            return undefined;
+        const chosen = (_k = (wanted
+            ? ((_j = candidates.find((candidate) => candidate.type === wanted)) !== null && _j !== void 0 ? _j : candidates.find((candidate) => candidate.type === "*"))
+            : candidates[0])) !== null && _k !== void 0 ? _k : candidates[0];
+        return chosen ? { node: target, slot: chosen.slot } : undefined;
     }
     validateDownstreamLink() {
         const enabled = this.getEnabledTargets();
@@ -159,10 +103,11 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         this.serialize_widgets = true;
         this.modeOn = -1;
         this.modeOff = -1;
+        this.savedRowValues = null;
+        this.savedPositionalValues = null;
+        this.restoringWorkflow = false;
         this.sourceWatchers = new Map();
-        this.pendingToggleValues = null;
-        this.pendingToggleNamed = null;
-        this.subgraphBridge = new SubgraphPromotionBridge(this, (widget) => !!(widget === null || widget === void 0 ? void 0 : widget.nodeKey));
+        this.actionBridge = new NodeModeActionBridge(this, (widget) => (widget === null || widget === void 0 ? void 0 : widget.nodeKey) ? (value) => { var _a; return (_a = widget.doModeChange) === null || _a === void 0 ? void 0 : _a.call(widget, value); } : null);
         this.installArrowOverlay();
         this.properties[PROPERTY_MATCH_COLORS] = "none";
         this.properties[PROPERTY_MATCH_TITLE] = "";
@@ -179,7 +124,6 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
             }
         });
         this.addOutput("OPT_CONNECTION", "*");
-        this.hookPromptEvents();
         this.hookPropertyChanges();
         return super.onConstructed();
     }
@@ -225,32 +169,14 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
             this.setDirtyCanvas(true, true);
         }
     }
-    syncPromotedWidgetsFromSource(sourceWidget) {
-        this.subgraphBridge.syncFromRow(sourceWidget);
-    }
-    hookPromptEvents() {
-        const begin = () => this.beginPromptRedirect();
-        const end = () => this.endPromptRedirect();
-        this.__rgthreeOnGraphToPrompt = begin;
-        this.__rgthreeOnGraphToPromptEnd = end;
-        rgthree.addEventListener("graph-to-prompt", begin);
-        rgthree.addEventListener("graph-to-prompt-end", end);
-    }
     onRemoved() {
         var _a;
         NODE_MODE_CHANGER_SERVICE.remove(this);
-        this.subgraphBridge.dispose();
+        this.actionBridge.dispose();
         for (const unwatch of this.sourceWatchers.values()) {
             unwatch();
         }
         this.sourceWatchers.clear();
-        const begin = this.__rgthreeOnGraphToPrompt;
-        const end = this.__rgthreeOnGraphToPromptEnd;
-        if (begin)
-            rgthree.removeEventListener("graph-to-prompt", begin);
-        if (end)
-            rgthree.removeEventListener("graph-to-prompt-end", end);
-        this.endPromptRedirect();
         (_a = super.onRemoved) === null || _a === void 0 ? void 0 : _a.call(this);
     }
     onConnectionsChange(...args) {
@@ -280,7 +206,9 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         var _a;
         (_a = super.onAdded) === null || _a === void 0 ? void 0 : _a.call(this, graph);
         NODE_MODE_CHANGER_SERVICE.add(this);
-        this.subgraphBridge.hook(graph);
+        this.actionBridge.hook(graph);
+        this.updateComputedDisabled();
+        this.actionBridge.bindRows();
     }
     collectAutomaticNodes() {
         var _a, _b;
@@ -320,18 +248,27 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
     }
     configure(info) {
         var _a;
-        var _b, _c;
-        super.configure(info);
-        const colors = String((_b = (_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_MATCH_COLORS]) !== null && _b !== void 0 ? _b : "").trim();
-        if (!colors || colors.toLowerCase() === "none") {
-            this.properties[PROPERTY_MATCH_COLORS] = "none";
+        var _b;
+        this.restoringWorkflow = true;
+        try {
+            super.configure(info);
+            const colors = String((_b = (_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_MATCH_COLORS]) !== null && _b !== void 0 ? _b : "").trim();
+            if (!colors || colors.toLowerCase() === "none") {
+                this.properties[PROPERTY_MATCH_COLORS] = "none";
+            }
+            this.savedRowValues = savedNamedWidgetValues(info);
+            this.savedPositionalValues = Array.isArray(info === null || info === void 0 ? void 0 : info.widgets_values)
+                ? info.widgets_values.filter((value) => typeof value === "boolean")
+                : null;
+            this.buildRowsNow(false);
         }
-        this.pendingToggleValues = Array.isArray(info === null || info === void 0 ? void 0 : info.widgets_values)
-            ? info.widgets_values.filter((v) => typeof v === "boolean")
-            : null;
-        this.pendingToggleNamed = (_c = info === null || info === void 0 ? void 0 : info.widgets_values_named) !== null && _c !== void 0 ? _c : null;
-        this.buildRowsNow(false);
-        queueMicrotask(() => this.buildRowsNow());
+        finally {
+            this.restoringWorkflow = false;
+        }
+        queueMicrotask(() => {
+            if (this.graph && !this.removed)
+                this.buildRowsNow();
+        });
     }
     buildRowsNow(prune = true) {
         if (!this.graph) {
@@ -371,9 +308,55 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
             });
         }
     }
+    boundaryRows() {
+        var _a;
+        var _b;
+        const rows = [];
+        for (const input of (_b = this.inputs) !== null && _b !== void 0 ? _b : []) {
+            if (String(input === null || input === void 0 ? void 0 : input.type) !== "BOOLEAN" || !((_a = input === null || input === void 0 ? void 0 : input.widget) === null || _a === void 0 ? void 0 : _a.name))
+                continue;
+            rows.push({ name: input.widget.name, input });
+        }
+        return rows;
+    }
+    explicitTargetsFromInputs(linkedNodes = []) {
+        var _a, _b;
+        var _c, _d, _e, _f, _g;
+        const targets = [];
+        const graph = this.graph;
+        const exists = (node) => { var _a, _b, _c; return !!node && (((_a = graph === null || graph === void 0 ? void 0 : graph.getNodeById) === null || _a === void 0 ? void 0 : _a.call(graph, node.id)) === node || ((_c = (_b = graph === null || graph === void 0 ? void 0 : graph.nodes) === null || _b === void 0 ? void 0 : _b.includes) === null || _c === void 0 ? void 0 : _c.call(_b, node))); };
+        const add = (node) => {
+            if (node && !targets.includes(node))
+                targets.push(node);
+        };
+        for (const input of (_c = this.inputs) !== null && _c !== void 0 ? _c : []) {
+            const link = (input === null || input === void 0 ? void 0 : input.link) != null ? (_a = graph === null || graph === void 0 ? void 0 : graph.getLink) === null || _a === void 0 ? void 0 : _a.call(graph, input.link) : null;
+            if (!link)
+                continue;
+            if (String(link.origin_id) === SUBGRAPH_INPUT_ID) {
+                const row = (_e = inputWidgetFor(input, (_d = this.widgets) !== null && _d !== void 0 ? _d : [])) !== null && _e !== void 0 ? _e : ((_f = this.widgets) !== null && _f !== void 0 ? _f : []).find((candidate) => this.slotForWidget(candidate) === input);
+                const target = row === null || row === void 0 ? void 0 : row.targetNode;
+                if (!exists(target))
+                    continue;
+                const linked = linkedNodes.includes(target);
+                const booleanProducer = ((_g = target.outputs) !== null && _g !== void 0 ? _g : []).some((output) => {
+                    var _a;
+                    const type = String((_a = output === null || output === void 0 ? void 0 : output.type) !== null && _a !== void 0 ? _a : "").toUpperCase();
+                    return type === "BOOLEAN" || type === "*";
+                });
+                if (linked || booleanProducer)
+                    add(target);
+                continue;
+            }
+            add((_b = graph === null || graph === void 0 ? void 0 : graph.getNodeById) === null || _b === void 0 ? void 0 : _b.call(graph, link.origin_id));
+        }
+        return targets;
+    }
     handleLinkedNodesStabilization(linkedNodes, prune = true) {
-        var _a, _b, _c, _d, _e, _f;
-        var _g;
+        var _a, _b, _c, _d, _e, _f, _g;
+        var _h, _j, _k, _l, _m;
+        const explicitTargets = this.explicitTargetsFromInputs(linkedNodes);
+        const effectiveLinked = explicitTargets.length ? explicitTargets : linkedNodes;
         const candidates = linkedNodes.length
             ? linkedNodes
             : this.hasMatchCondition()
@@ -381,7 +364,20 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
                 : [];
         this.watchFilterSources(candidates);
         let changed = false;
-        const nodes = this.getTargetNodes(linkedNodes);
+        const nodes = this.getTargetNodes(effectiveLinked);
+        if (!this.widgets.length && this.restoringWorkflow) {
+            const graphNodes = (_h = (_a = this.graph) === null || _a === void 0 ? void 0 : _a.nodes) !== null && _h !== void 0 ? _h : [];
+            for (const { name, input } of this.boundaryRows()) {
+                const nodeKey = String((_j = input.name) !== null && _j !== void 0 ? _j : "");
+                const target = (_k = graphNodes.find((node) => { var _a; return `${(_a = node.graph) === null || _a === void 0 ? void 0 : _a.id}:${node.id}` === nodeKey; })) !== null && _k !== void 0 ? _k : graphNodes.find((node) => formatRowLabel(node) === name);
+                if (!target || target === this)
+                    continue;
+                const saved = (_b = this.savedRowValues) === null || _b === void 0 ? void 0 : _b[name];
+                const row = createNodeModeToggleRowWidget(target, this, `${(_c = target.graph) === null || _c === void 0 ? void 0 : _c.id}:${target.id}`, input, typeof saved === "boolean" ? saved : undefined, name);
+                if (row)
+                    changed = true;
+            }
+        }
         const plannedSlots = planRowInputSlots(this, nodes
             .filter((node) => {
             var _a;
@@ -403,40 +399,45 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
         }));
         let index = 0;
         for (const node of nodes) {
-            const graphId = (_g = (_a = node.graph) === null || _a === void 0 ? void 0 : _a.id) !== null && _g !== void 0 ? _g : app.graph.id;
+            const graphId = (_l = (_d = node.graph) === null || _d === void 0 ? void 0 : _d.id) !== null && _l !== void 0 ? _l : app.graph.id;
             const nodeKey = `${graphId}:${node.id}`;
             let widget = this.widgets.find((w) => w.nodeKey === nodeKey);
             const label = formatRowLabel(node);
-            const namedValue = (_b = this.pendingToggleNamed) === null || _b === void 0 ? void 0 : _b[label];
-            const indexedValue = (_c = this.pendingToggleValues) === null || _c === void 0 ? void 0 : _c[index];
-            const pending = typeof namedValue === "boolean" ? namedValue : indexedValue;
             if (!widget) {
-                widget = createNodeModeToggleRowWidget(node, this, nodeKey, plannedSlots.get(node));
-                if (!widget) {
+                const restored = this.widgets.find((w) => !w.nodeKey && w.name === label);
+                if (restored)
+                    widget = restored;
+            }
+            if (!widget) {
+                const saved = (_e = this.savedRowValues) === null || _e === void 0 ? void 0 : _e[label];
+                const initialValue = typeof saved === "boolean" ? saved : (_f = this.savedPositionalValues) === null || _f === void 0 ? void 0 : _f[index];
+                widget = createNodeModeToggleRowWidget(node, this, nodeKey, plannedSlots.get(node), typeof initialValue === "boolean" ? initialValue : undefined);
+                if (!widget)
                     continue;
-                }
-                widget.value = typeof pending === "boolean" ? pending : node.mode === this.modeOn;
                 changed = true;
             }
             const row = widget;
+            row.nodeKey = nodeKey;
             row.targetNode = node;
-            if (row.name !== label) {
-                row.name = label;
+            if (row.label !== label) {
+                row.label = label;
                 changed = true;
             }
-            const shouldBeOn = node.mode === this.modeOn;
-            if (!((_d = row.isDrivenByLink) === null || _d === void 0 ? void 0 : _d.call(row)) && row.value !== shouldBeOn) {
-                row.value = shouldBeOn;
-                changed = true;
+            if (!this.restoringWorkflow) {
+                const shouldBeOn = node.mode === this.modeOn;
+                if (!((_g = row.isDrivenByLink) === null || _g === void 0 ? void 0 : _g.call(row)) && Boolean(row.value) !== shouldBeOn) {
+                    row.value = shouldBeOn;
+                }
             }
             if (this.widgets[index] !== widget) {
                 const oldIndex = this.widgets.findIndex((w) => w === widget);
                 this.widgets.splice(index, 0, this.widgets.splice(oldIndex, 1)[0]);
-                changed = true;
             }
             index++;
         }
-        if (prune) {
+        if (prune && !this.restoringWorkflow) {
+            this.savedRowValues = null;
+            this.savedPositionalValues = null;
             while (this.widgets.length > index) {
                 this.removeWidget(index);
                 changed = true;
@@ -444,8 +445,8 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
             if (this.inputs) {
                 for (let i = this.inputs.length - 1; i >= 0; i--) {
                     const input = this.inputs[i];
-                    const isRowSlot = this.widgets.some((w) => w.inputSlot === input);
-                    if (!isRowSlot && input.type === "BOOLEAN") {
+                    const bound = ((_m = this.widgets) !== null && _m !== void 0 ? _m : []).some((row) => input._widget === row || this.slotForWidget(row) === input);
+                    if (input.type === "BOOLEAN" && !bound) {
                         this.removeInput(i);
                         changed = true;
                     }
@@ -456,11 +457,8 @@ export class BaseNodeModeChanger extends BaseAnyInputConnectedNode {
             const needed = this.computeSize(undefined);
             this.setSize([this.size[0], Math.max(this.size[1], needed[1])]);
         }
-        this.pendingToggleValues = null;
-        this.pendingToggleNamed = null;
-        (_f = (_e = this).updateComputedDisabled) === null || _f === void 0 ? void 0 : _f.call(_e);
-        this.subgraphBridge.refreshHostBindings();
-        this.subgraphBridge.bindRows();
+        this.updateComputedDisabled();
+        this.actionBridge.bindRows();
         scheduleControllerSync(this);
         return changed;
     }

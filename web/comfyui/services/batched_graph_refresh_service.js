@@ -1,5 +1,6 @@
 import { app } from "../../../scripts/app.js";
 import { watchGraphChanges } from "../utils_graph_change.js";
+import { graphSubgraphs, onWorkflowGraphChanged } from "../comfy_compat.js";
 export class BatchedGraphRefreshService {
     constructor() {
         this.graphSubscriptions = new Map();
@@ -33,11 +34,8 @@ export class BatchedGraphRefreshService {
             return graphs;
         }
         graphs.add(root);
-        const subgraphs = root.subgraphs;
-        if (subgraphs === null || subgraphs === void 0 ? void 0 : subgraphs.values) {
-            for (const sub of subgraphs.values())
-                graphs.add(sub);
-        }
+        for (const sub of graphSubgraphs(root))
+            graphs.add(sub);
         return graphs;
     }
     subscribeGraphChanges() {
@@ -79,6 +77,10 @@ export class BatchedGraphRefreshService {
         }
         canvasElement.addEventListener("litegraph:set-graph", () => {
             this.onGraphSwitched();
+            this.subscribeGraphChanges();
+            this.scheduleRun();
+        });
+        onWorkflowGraphChanged(app, () => {
             this.subscribeGraphChanges();
             this.scheduleRun();
         });

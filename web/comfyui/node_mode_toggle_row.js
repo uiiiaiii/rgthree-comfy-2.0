@@ -1,5 +1,5 @@
-import { applyToggleRestriction } from "./mode_changer_shared.js";
-import { isDrivenByExternalLink, changeModeOfNodes } from "./utils.js";
+import { applyToggleRestriction, bindRowInputSlot } from "./mode_changer_shared.js";
+import { changeModeOfNodes } from "./utils.js";
 import { scheduleNavButton } from "./nav_button.js";
 import { scheduleControllerSync } from "./controller_sync.js";
 import { watchNodeMode } from "./mode_watch.js";
@@ -60,38 +60,35 @@ export function isOnNavArrow(pos, nodeWidth, top, height) {
     const dy = pos[1] - centerY;
     return dx * dx + dy * dy <= NAV_ARROW.hitRadius * NAV_ARROW.hitRadius;
 }
-export function createNodeModeToggleRowWidget(targetNode, controller, nodeKey, reusableSlot) {
-    var _a;
-    var _b;
+export function createNodeModeToggleRowWidget(targetNode, controller, nodeKey, reusableSlot, savedValue, savedName) {
     const label = formatRowLabel(targetNode);
-    const widget = controller.addWidget("toggle", label, targetNode.mode === controller.modeOn, (value) => {
+    const widget = controller.addWidget("toggle", savedName !== null && savedName !== void 0 ? savedName : label, typeof savedValue === "boolean" ? savedValue : targetNode.mode === controller.modeOn, (value) => {
         widget.doModeChange(value);
     }, { serialize: true });
     if (!widget) {
         return null;
     }
+    if (!controller.widgets.includes(widget) || widget.type !== "toggle") {
+        return null;
+    }
+    if (savedName && widget.label !== label)
+        widget.label = label;
     widget.nodeKey = nodeKey;
     widget.targetNode = targetNode;
-    const slot = (_b = reusableSlot !== null && reusableSlot !== void 0 ? reusableSlot : (_a = controller.inputs) === null || _a === void 0 ? void 0 : _a.find((input) => (input === null || input === void 0 ? void 0 : input.name) === nodeKey && (input === null || input === void 0 ? void 0 : input.type) === "BOOLEAN")) !== null && _b !== void 0 ? _b : controller.addInput(nodeKey, "BOOLEAN", { widget, label });
-    slot.widget = widget;
-    slot.label = label;
-    widget.inputSlot = slot !== null && slot !== void 0 ? slot : null;
+    const slot = bindRowInputSlot(controller, widget, label, reusableSlot, nodeKey);
     widget.doModeChange = (force, skipOtherNodeCheck) => {
-        let turnOn = force != null ? force : !widget.value;
+        var _a;
+        let turnOn = force != null ? Boolean(force) : !Boolean(widget.value);
         turnOn = applyToggleRestriction(controller, widget, turnOn, skipOtherNodeCheck);
         changeModeOfNodes(targetNode, turnOn ? controller.modeOn : controller.modeOff);
-        widget.value = turnOn;
+        (_a = controller.actionBridge) === null || _a === void 0 ? void 0 : _a.reflect(widget, targetNode.mode === controller.modeOn);
     };
-    widget.isDrivenByLink = () => isDrivenByExternalLink(controller, widget.inputSlot);
+    widget.isDrivenByLink = () => controller.rowIsExternallyLinked(widget);
     widget.jumpToTarget = () => jumpToNode(controller, targetNode);
     scheduleNavButton(controller, widget, () => { var _a; return !!((_a = controller.properties) === null || _a === void 0 ? void 0 : _a["showNav"]); });
     const unwatchMode = watchNodeMode(targetNode, () => {
         var _a;
-        const shouldBeOn = targetNode.mode === controller.modeOn;
-        if (widget.value !== shouldBeOn) {
-            widget.value = shouldBeOn;
-        }
-        (_a = controller.syncPromotedWidgetsFromSource) === null || _a === void 0 ? void 0 : _a.call(controller, widget);
+        (_a = controller.actionBridge) === null || _a === void 0 ? void 0 : _a.reflect(widget, targetNode.mode === controller.modeOn);
         scheduleControllerSync(controller);
     });
     const previousOnRemove = widget.onRemove;

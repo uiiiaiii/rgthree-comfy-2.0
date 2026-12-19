@@ -8,9 +8,10 @@ import { scheduleNavButton } from "./nav_button.js";
 import { scheduleControllerSync } from "./controller_sync.js";
 import { watchObjectProperty } from "./source_watch.js";
 import { MATCH_COLORS, SORT_VALUES, TOGGLE_RESTRICTIONS } from "./node_properties.js";
+import { NodeModeActionBridge } from "./node_mode_action_bridge.js";
 import { watchNodeMode } from "./mode_watch.js";
-import { SubgraphPromotionBridge } from "./subgraph_promoted_controls.js";
-import { PROPERTY_MATCH_COLORS, PROPERTY_MATCH_TITLE, PROPERTY_SHOW_ALL_GRAPHS, PROPERTY_SHOW_NAV, PROPERTY_SORT, PROPERTY_SORT_CUSTOM_ALPHA, PROPERTY_TOGGLE_RESTRICTION as PROPERTY_RESTRICTION, applyToggleRestriction, filterByTitleAndColor, hookControllerProperties, normalizeColorList, planRowInputSlots, sortByProperty, } from "./mode_changer_shared.js";
+import { inputBoundToWidget as inputBoundToRowCompat, inputMatchesWidget, measureUnmeasuredGraphNodes, recomputeGroupMembers, savedNamedWidgetValues, setWidgetProperty, syncInputWidgetLocator, } from "./comfy_compat.js";
+import { PROPERTY_MATCH_COLORS, PROPERTY_MATCH_TITLE, PROPERTY_SHOW_ALL_GRAPHS, PROPERTY_SHOW_NAV, PROPERTY_SORT, PROPERTY_SORT_CUSTOM_ALPHA, PROPERTY_TOGGLE_RESTRICTION as PROPERTY_RESTRICTION, applyToggleRestriction, filterByTitleAndColor, hookControllerProperties, normalizeColorList, planRowInputSlots, bindRowInputSlot, sortByProperty, } from "./mode_changer_shared.js";
 function getFastGroupKey(group) {
     var _a;
     var _b, _c;
@@ -22,10 +23,16 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
         super(title);
         this.modeOn = LiteGraph.ALWAYS;
         this.modeOff = LiteGraph.NEVER;
-        this.serialize_widgets = false;
+        this.serialize_widgets = true;
         this.helpActions = "mute and unmute";
         this.groupSourceWatchers = new Map();
-        this.subgraphBridge = new SubgraphPromotionBridge(this, (widget) => !!(widget === null || widget === void 0 ? void 0 : widget.fastGroupKey));
+        this.restoringWorkflow = false;
+        this.savedRowValues = null;
+        this.savedPositionalValues = null;
+        this.graphLifecycle = null;
+        this.awaitingConfiguration = false;
+        this.actionBridge = new NodeModeActionBridge(this, (widget) => (widget === null || widget === void 0 ? void 0 : widget.fastGroupKey) ? (value) => { var _a; return (_a = widget.doModeChange) === null || _a === void 0 ? void 0 : _a.call(widget, value); } : null);
+        this.memberWatchers = new Map();
         this.installArrowOverlay();
         this.properties[PROPERTY_MATCH_COLORS] = "none";
         this.properties[PROPERTY_MATCH_TITLE] = "";
@@ -54,25 +61,59 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
     configure(info) {
         var _a;
         var _b;
-        super.configure(info);
-        const colors = String((_b = (_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_MATCH_COLORS]) !== null && _b !== void 0 ? _b : "").trim();
-        if (!colors || colors.toLowerCase() === "none") {
-            this.properties[PROPERTY_MATCH_COLORS] = "none";
+        this.restoringWorkflow = true;
+        try {
+            super.configure(info);
+            const colors = String((_b = (_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_MATCH_COLORS]) !== null && _b !== void 0 ? _b : "").trim();
+            if (!colors || colors.toLowerCase() === "none") {
+                this.properties[PROPERTY_MATCH_COLORS] = "none";
+            }
+            this.savedRowValues = savedNamedWidgetValues(info);
+            this.savedPositionalValues = Array.isArray(info === null || info === void 0 ? void 0 : info.widgets_values)
+                ? info.widgets_values.filter((value) => typeof value === "boolean")
+                : null;
+            this.refreshWidgets(false);
         }
-        this.refreshWidgets(false);
-        queueMicrotask(() => this.refreshWidgets());
+        finally {
+            this.restoringWorkflow = false;
+        }
     }
     onAdded(graph) {
+        var _a;
+        this.awaitingConfiguration = true;
+        queueMicrotask(() => {
+            this.awaitingConfiguration = false;
+            if (this.graph && !this.removed)
+                this.refreshWidgets();
+        });
         FAST_GROUPS_SERVICE.addFastGroupNode(this);
-        this.subgraphBridge.hook(graph);
+        this.actionBridge.hook(graph);
+        (_a = this.graphLifecycle) === null || _a === void 0 ? void 0 : _a.abort();
+        this.graphLifecycle = new AbortController();
+        const { signal } = this.graphLifecycle;
+        graph.events.addEventListener("configured", () => {
+            if (this.graph && !this.removed && !this.awaitingConfiguration)
+                this.refreshWidgets();
+        }, { signal });
+        graph.events.addEventListener("node:added", () => {
+            if (this.graph && !this.removed && !this.awaitingConfiguration)
+                this.refreshWidgets();
+        }, { signal });
+        this.updateComputedDisabled();
+        this.actionBridge.bindRows();
     }
-    onRemoved() {
-        for (const unwatch of this.groupSourceWatchers.values()) {
+    onRemoved(graph) {
+        var _a;
+        (_a = this.graphLifecycle) === null || _a === void 0 ? void 0 : _a.abort();
+        this.graphLifecycle = null;
+        for (const unwatch of this.groupSourceWatchers.values())
             unwatch();
-        }
         this.groupSourceWatchers.clear();
-        this.subgraphBridge.dispose();
+        for (const row of [...this.memberWatchers.keys()])
+            this.unwatchGroupMembers(row);
+        this.actionBridge.dispose();
         FAST_GROUPS_SERVICE.removeFastGroupNode(this);
+        super.onRemoved();
     }
     watchGroupSources(groups) {
         const keep = new Set(groups);
@@ -83,24 +124,58 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
             }
         }
         for (const group of groups) {
-            if (this.groupSourceWatchers.has(group)) {
+            if (this.groupSourceWatchers.has(group))
                 continue;
-            }
-            const unwatchColor = watchObjectProperty(group, "color", () => {
-                FAST_GROUPS_SERVICE.refreshNow();
-            });
-            const unwatchTitle = watchObjectProperty(group, "title", () => {
-                FAST_GROUPS_SERVICE.refreshNow();
-            });
+            const unwatchTitle = watchObjectProperty(group, "title", () => this.requestRefresh());
+            const unwatchColor = watchObjectProperty(group, "color", () => this.requestRefresh());
             this.groupSourceWatchers.set(group, () => {
-                unwatchColor();
                 unwatchTitle();
+                unwatchColor();
             });
         }
     }
+    requestRefresh() {
+        if (this.graph && !this.restoringWorkflow)
+            FAST_GROUPS_SERVICE.refreshNow();
+    }
+    syncRow(row) {
+        var _a;
+        if (!(row === null || row === void 0 ? void 0 : row.group) || ((_a = row.isDrivenByLink) === null || _a === void 0 ? void 0 : _a.call(row)) || this.restoringWorkflow)
+            return;
+        const active = getGroupNodes(row.group).some((member) => member.mode === this.modeOn);
+        if (Boolean(row.value) !== active)
+            this.actionBridge.reflect(row, active);
+    }
+    watchGroupMembers(row) {
+        let watched = this.memberWatchers.get(row);
+        if (!watched) {
+            watched = new Map();
+            this.memberWatchers.set(row, watched);
+        }
+        const members = new Set(getGroupNodes(row.group));
+        for (const [member, off] of watched) {
+            if (members.has(member))
+                continue;
+            off();
+            watched.delete(member);
+        }
+        for (const member of members) {
+            if (watched.has(member))
+                continue;
+            watched.set(member, watchNodeMode(member, () => this.syncRow(row)));
+        }
+    }
+    unwatchGroupMembers(row) {
+        const watched = this.memberWatchers.get(row);
+        if (!watched)
+            return;
+        for (const off of watched.values())
+            off();
+        this.memberWatchers.delete(row);
+    }
     refreshWidgets(prune = true) {
-        var _a, _b, _c, _d, _e, _f;
-        var _g, _h, _j, _k, _l;
+        var _a, _b, _c, _d, _e, _f, _g, _h;
+        var _j, _k, _l, _m, _o, _p, _q, _r, _s, _t, _u, _v, _w, _x;
         let sort = this.getPropString(PROPERTY_SORT, '') || "position";
         let customAlpha = "";
         if (sort === "custom alphabet") {
@@ -113,84 +188,144 @@ export class BaseFastGroupsModeChanger extends RgthreeBaseVirtualNode {
                 customAlpha = "";
             }
         }
-        const root = (_g = (_a = this.graph) === null || _a === void 0 ? void 0 : _a.rootGraph) !== null && _g !== void 0 ? _g : app.graph;
+        const root = (_j = (_a = this.graph) === null || _a === void 0 ? void 0 : _a.rootGraph) !== null && _j !== void 0 ? _j : app.graph;
+        const controller = this.graph ? this : ((_k = (_b = root === null || root === void 0 ? void 0 : root.getNodeById) === null || _b === void 0 ? void 0 : _b.call(root, this.id)) !== null && _k !== void 0 ? _k : this);
+        const ownGraph = (_l = controller.graph) !== null && _l !== void 0 ? _l : root;
         let groups = [...FAST_GROUPS_SERVICE.getGroups(sort, root)];
         this.watchGroupSources(groups);
         if (sort === "custom alphabet") {
             groups = sortByProperty(groups, sort, customAlpha, (group) => group.title, (group) => group._pos);
         }
-        const filterColors = normalizeColorList((_h = (_b = this.properties) === null || _b === void 0 ? void 0 : _b[PROPERTY_MATCH_COLORS]) !== null && _h !== void 0 ? _h : "", (color) => { var _a; return (_a = LGraphCanvas.node_colors[color]) === null || _a === void 0 ? void 0 : _a.groupcolor; });
+        const filterColors = normalizeColorList((_m = (_c = this.properties) === null || _c === void 0 ? void 0 : _c[PROPERTY_MATCH_COLORS]) !== null && _m !== void 0 ? _m : "", (color) => { var _a; return (_a = LGraphCanvas.node_colors[color]) === null || _a === void 0 ? void 0 : _a.groupcolor; });
         const matchTitle = this.getPropString(PROPERTY_MATCH_TITLE, '').trim();
-        const showAllGraphs = (_c = this.properties) === null || _c === void 0 ? void 0 : _c[PROPERTY_SHOW_ALL_GRAPHS];
-        const currentGraph = (_k = (_j = app.canvas.getCurrentGraph()) !== null && _j !== void 0 ? _j : this.graph) !== null && _k !== void 0 ? _k : root;
-        const visibleGroups = filterByTitleAndColor(groups, matchTitle, filterColors, (group) => group.title, (group) => group.color).filter((group) => showAllGraphs || group.graph === currentGraph);
-        const plannedSlots = planRowInputSlots(this, visibleGroups
-            .filter((group) => {
-            var _a;
+        const showAllGraphs = (_d = this.properties) === null || _d === void 0 ? void 0 : _d[PROPERTY_SHOW_ALL_GRAPHS];
+        const visibleGroups = filterByTitleAndColor(groups, matchTitle, filterColors, (group) => group.title, (group) => group.color).filter((group) => showAllGraphs || group.graph === ownGraph);
+        const groupsNeedingRows = visibleGroups.filter((group) => {
             const groupKey = getFastGroupKey(group);
-            return !((_a = this.widgets) !== null && _a !== void 0 ? _a : []).some((w) => (w === null || w === void 0 ? void 0 : w.fastGroupKey) === groupKey);
-        })
-            .map((group) => { var _a; return ({
+            return !controller.widgets.some((w) => (w === null || w === void 0 ? void 0 : w.fastGroupKey) === groupKey);
+        });
+        const plannedSlots = planRowInputSlots(controller, groupsNeedingRows.map((group) => { var _a; return ({
             target: group,
             nodeKey: getFastGroupKey(group),
             identity: (_a = group.id) !== null && _a !== void 0 ? _a : group.title,
             label: `Enable ${group.title}`,
         }); }));
+        if (this.restoringWorkflow) {
+            for (const widget of [...((_o = controller.widgets) !== null && _o !== void 0 ? _o : [])]) {
+                if (!widget || widget.fastGroupKey)
+                    continue;
+                const input = ((_p = controller.inputs) !== null && _p !== void 0 ? _p : []).find((candidate) => (candidate === null || candidate === void 0 ? void 0 : candidate.type) === "BOOLEAN" && this.inputMatchesRow(controller, candidate, widget));
+                const label = String((_r = (_q = widget.label) !== null && _q !== void 0 ? _q : widget.name) !== null && _r !== void 0 ? _r : "");
+                const exact = groups.find((candidate) => getFastGroupKey(candidate) === label);
+                const byLabel = groups.find((candidate) => label === `Enable ${candidate.title}` || label === `启用 ${candidate.title}`);
+                const suffixNumber = (_s = (_e = /\(#\d+\)$/.exec(label)) === null || _e === void 0 ? void 0 : _e[1]) !== null && _s !== void 0 ? _s : (_f = /#\d+$/.exec(label)) === null || _f === void 0 ? void 0 : _f[0];
+                const bySuffix = suffixNumber
+                    ? groups.find((candidate) => `Enable ${candidate.title}${suffixNumber}` === label)
+                    : undefined;
+                const byInputName = input
+                    ? groups.find((candidate) => { var _a; return getFastGroupKey(candidate) === String((_a = input.name) !== null && _a !== void 0 ? _a : ""); })
+                    : undefined;
+                const group = (_u = (_t = exact !== null && exact !== void 0 ? exact : bySuffix) !== null && _t !== void 0 ? _t : byLabel) !== null && _u !== void 0 ? _u : byInputName;
+                if (!group)
+                    continue;
+                const key = getFastGroupKey(group);
+                widget.fastGroupKey = key;
+                widget.group = group;
+                widget.name = `Enable ${group.title}`;
+                if (input) {
+                    if (!input.widget)
+                        input.widget = { name: widget.name };
+                    input.widget.name = widget.name;
+                    input.label = widget.label = `Enable ${group.title}`;
+                }
+            }
+        }
         let index = 0;
         for (const group of visibleGroups) {
             let isDirty = false;
             const widgetLabel = `Enable ${group.title}`;
             const groupKey = getFastGroupKey(group);
-            let widget = this.widgets.find((w) => w.fastGroupKey === groupKey);
+            let widget = controller.widgets.find((w) => w.fastGroupKey === groupKey);
             if (!widget) {
-                widget = createFastGroupsToggleRowWidget(group, this, groupKey, plannedSlots.get(group));
-                const needed = this.computeSize();
-                this.setSize([this.size[0], Math.max(this.size[1], needed[1])]);
+                const saved = (_g = this.savedRowValues) === null || _g === void 0 ? void 0 : _g[widgetLabel];
+                const initialValue = typeof saved === "boolean" ? saved : (_h = this.savedPositionalValues) === null || _h === void 0 ? void 0 : _h[index];
+                widget = createFastGroupsToggleRowWidget(group, controller, groupKey, plannedSlots.get(group), typeof initialValue === "boolean" ? initialValue : undefined);
+                if (!widget)
+                    continue;
+                const needed = controller.computeSize();
+                controller.setSize([controller.size[0], Math.max(controller.size[1], needed[1])]);
                 isDirty = true;
             }
             widget.group = group;
-            if (widget.name != widgetLabel) {
+            if (widget.name !== widgetLabel) {
+                const boundInput = ((_v = controller.inputs) !== null && _v !== void 0 ? _v : []).find((candidate) => inputMatchesWidget(candidate, widget));
                 widget.name = widgetLabel;
-                isDirty = true;
-            }
-            if (group.rgthree_hasAnyActiveNode != null &&
-                widget.value != group.rgthree_hasAnyActiveNode) {
-                if (!((_d = widget.isDrivenByLink) === null || _d === void 0 ? void 0 : _d.call(widget))) {
-                    widget.value = group.rgthree_hasAnyActiveNode;
+                if (boundInput) {
+                    (_w = boundInput.widget) !== null && _w !== void 0 ? _w : (boundInput.widget = { name: widget.name });
+                    syncInputWidgetLocator(boundInput, widget);
+                    if (!boundInput.label || /^[0-9a-f-]{36}:[^:]+$/i.test(String(boundInput.label))) {
+                        boundInput.label = widgetLabel;
+                    }
                 }
                 isDirty = true;
             }
-            if (this.widgets[index] !== widget) {
-                const oldIndex = this.widgets.findIndex((w) => w === widget);
-                this.widgets.splice(index, 0, this.widgets.splice(oldIndex, 1)[0]);
-                isDirty = true;
+            if (widget.label !== widgetLabel) {
+                if (setWidgetProperty(widget, "label", widgetLabel))
+                    isDirty = true;
+            }
+            const membershipGraph = (_x = group.graph) !== null && _x !== void 0 ? _x : controller.graph;
+            measureUnmeasuredGraphNodes(membershipGraph, controller);
+            recomputeGroupMembers(group);
+            controller.watchGroupMembers(widget);
+            if (widget.label !== widgetLabel)
+                widget.label = widgetLabel;
+            this.actionBridge.bindRows();
+            if (!this.restoringWorkflow)
+                controller.syncRow(widget);
+            if (controller.widgets[index] !== widget) {
+                const oldIndex = controller.widgets.findIndex((w) => w === widget);
+                controller.widgets.splice(index, 0, controller.widgets.splice(oldIndex, 1)[0]);
             }
             if (isDirty) {
-                this.setDirtyCanvas(true, false);
+                controller.setDirtyCanvas(true, false);
             }
             index++;
         }
-        if (prune) {
-            while ((this.widgets || [])[index]) {
-                this.removeWidget(index);
+        if (prune && !this.restoringWorkflow) {
+            this.savedRowValues = null;
+            this.savedPositionalValues = null;
+            while (controller.widgets[index]) {
+                controller.removeWidget(index);
             }
-            if (this.inputs) {
-                for (let i = this.inputs.length - 1; i >= 0; i--) {
-                    const input = this.inputs[i];
-                    const isRowSlot = ((_l = this.widgets) !== null && _l !== void 0 ? _l : []).some((w) => w.inputSlot === input);
-                    if (!isRowSlot && input.type === "BOOLEAN") {
-                        this.removeInput(i);
-                    }
+            for (let i = controller.inputs.length - 1; i >= 0; i--) {
+                const input = controller.inputs[i];
+                if (input.type === "BOOLEAN" && !this.inputBoundToRow(controller, input)) {
+                    controller.removeInput(i);
                 }
             }
         }
-        (_f = (_e = this).updateComputedDisabled) === null || _f === void 0 ? void 0 : _f.call(_e);
-        this.subgraphBridge.refreshHostBindings();
-        this.subgraphBridge.bindRows();
-        scheduleControllerSync(this);
+        controller.updateComputedDisabled();
+        this.actionBridge.bindRows();
+        scheduleControllerSync(controller);
     }
-    syncPromotedWidgetsFromSource(sourceWidget) {
-        this.subgraphBridge.syncFromRow(sourceWidget);
+    inputMatchesRow(controller, input, row) {
+        return (inputMatchesWidget(input, row) ||
+            (!!(row === null || row === void 0 ? void 0 : row.fastGroupKey) && (input === null || input === void 0 ? void 0 : input.name) === row.fastGroupKey));
+    }
+    inputBoundToRow(controller, input) {
+        return controller.widgets.some((row) => inputBoundToRowCompat(input, row));
+    }
+    removeWidget(widget) {
+        var _a, _b;
+        const row = typeof widget === "number" ? this.widgets[widget] : widget;
+        if (row)
+            this.unwatchGroupMembers(row);
+        if (row && typeof ((_b = (_a = globalThis.LGraphNode) === null || _a === void 0 ? void 0 : _a.prototype) === null || _b === void 0 ? void 0 : _b.removeWidget) === "function") {
+            globalThis.LGraphNode.prototype.removeWidget.call(this, row);
+        }
+        else {
+            super.removeWidget(widget);
+        }
     }
     onPointerDown(pointer, node, canvas) {
         return hitTestRowArrow(this, node, canvas, (row) => { var _a; return !!((_a = row === null || row === void 0 ? void 0 : row.nodeKey) !== null && _a !== void 0 ? _a : row === null || row === void 0 ? void 0 : row.fastGroupKey); }, () => { var _a; return !!((_a = this.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV]); });
@@ -351,83 +486,56 @@ function jumpToGroup(node, group) {
     ];
     (_c = canvas.setDirty) === null || _c === void 0 ? void 0 : _c.call(canvas, true, true);
 }
-function createFastGroupsToggleRowWidget(group, node, fastGroupKey, reusableSlot) {
-    var _a;
-    var _b, _c;
+function createFastGroupsToggleRowWidget(group, node, fastGroupKey, reusableSlot, savedValue, savedName) {
     const label = `Enable ${group.title}`;
-    const widget = node.addWidget("toggle", label, (_b = group.rgthree_hasAnyActiveNode) !== null && _b !== void 0 ? _b : false, (value) => {
-        widget.doModeChange(value);
-    }, { serialize: false });
-    if (!widget) {
+    const widget = node.addWidget("toggle", savedName !== null && savedName !== void 0 ? savedName : label, typeof savedValue === "boolean"
+        ? savedValue
+        : getGroupNodes(group).some((member) => member.mode === node.modeOn), (value) => widget.doModeChange(value), { serialize: true });
+    if (!widget || !node.widgets.includes(widget) || widget.type !== "toggle")
         return null;
-    }
+    if (savedName && widget.label !== label)
+        widget.label = label;
     widget.fastGroupKey = fastGroupKey;
     widget.group = group;
-    const slot = (_c = reusableSlot !== null && reusableSlot !== void 0 ? reusableSlot : (_a = node.inputs) === null || _a === void 0 ? void 0 : _a.find((input) => (input === null || input === void 0 ? void 0 : input.name) === fastGroupKey && (input === null || input === void 0 ? void 0 : input.type) === "BOOLEAN")) !== null && _c !== void 0 ? _c : node.addInput(fastGroupKey, "BOOLEAN", { widget, label });
-    if (slot) {
-        slot.widget = widget;
-        slot.label = label;
-    }
-    widget.inputSlot = slot !== null && slot !== void 0 ? slot : null;
+    bindRowInputSlot(node, widget, label, reusableSlot, fastGroupKey);
+    widget.jumpToTarget = () => jumpToGroup(node, group);
+    widget.isDrivenByLink = () => {
+        var _a;
+        const input = ((_a = node.inputs) !== null && _a !== void 0 ? _a : []).find((candidate) => { var _a; return (candidate === null || candidate === void 0 ? void 0 : candidate.type) === "BOOLEAN" && ((_a = candidate === null || candidate === void 0 ? void 0 : candidate.widget) === null || _a === void 0 ? void 0 : _a.name) === widget.name; });
+        return !!input && isDrivenByExternalLink(node, input);
+    };
     widget.doModeChange = (force, skipOtherNodeCheck) => {
-        var _a;
-        widget.group.recomputeInsideNodes();
-        const hasAnyActiveNodes = getGroupNodes(widget.group).some((n) => n.mode === LiteGraph.ALWAYS);
-        let newValue = force != null ? force : !hasAnyActiveNodes;
+        recomputeGroupMembers(group);
+        const members = getGroupNodes(group);
+        node.watchGroupMembers(widget);
+        const hasAnyActiveNodes = members.some((member) => member.mode === node.modeOn);
+        let newValue = force != null ? Boolean(force) : !hasAnyActiveNodes;
         newValue = applyToggleRestriction(node, widget, newValue, skipOtherNodeCheck);
-        changeModeOfNodes(getGroupNodes(widget.group), newValue ? node.modeOn : node.modeOff);
-        widget.group.rgthree_hasAnyActiveNode = newValue;
-        widget.value = newValue;
-        (_a = node.syncPromotedWidgetsFromSource) === null || _a === void 0 ? void 0 : _a.call(node, widget);
+        if (!members.length)
+            newValue = false;
+        changeModeOfNodes(members, newValue ? node.modeOn : node.modeOff);
+        node.actionBridge.reflect(widget, members.some((member) => member.mode === node.modeOn));
     };
-    widget.isDrivenByLink = () => isDrivenByExternalLink(node, widget.inputSlot);
-    widget.jumpToTarget = () => jumpToGroup(node, widget.group);
     scheduleNavButton(node, widget, () => { var _a; return !!((_a = node.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV]); });
-    const syncFromGroup = () => {
-        var _a;
-        const active = getGroupNodes(group).some((n) => n.mode === node.modeOn);
-        group.rgthree_hasAnyActiveNode = active;
-        if (widget.value === active) {
-            return;
-        }
-        widget.value = active;
-        (_a = node.syncPromotedWidgetsFromSource) === null || _a === void 0 ? void 0 : _a.call(node, widget);
-        scheduleControllerSync(node);
-    };
-    const unwatchMembers = [];
-    widget.watchGroupMembers = () => {
-        for (const member of getGroupNodes(group)) {
-            unwatchMembers.push(watchNodeMode(member, syncFromGroup));
-        }
-    };
-    widget.watchGroupMembers();
     const previousOnRemove = widget.onRemove;
     widget.onRemove = () => {
-        for (const off of unwatchMembers.splice(0)) {
-            off();
-        }
+        node.unwatchGroupMembers(widget);
         previousOnRemove === null || previousOnRemove === void 0 ? void 0 : previousOnRemove.call(widget);
     };
     widget.onPointerDown = (pointer, host, canvas) => {
         var _a, _b, _c;
         var _d, _e, _f, _g;
-        if (!((_a = node.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV])) {
+        if (!((_a = node.properties) === null || _a === void 0 ? void 0 : _a[PROPERTY_SHOW_NAV]))
             return false;
-        }
         const graphMouse = canvas === null || canvas === void 0 ? void 0 : canvas.graph_mouse;
-        if (!Array.isArray(graphMouse) || graphMouse.length < 2) {
+        if (!Array.isArray(graphMouse) || graphMouse.length < 2)
             return false;
-        }
         const nodePos = (_d = host === null || host === void 0 ? void 0 : host.pos) !== null && _d !== void 0 ? _d : [0, 0];
-        const pos = [
-            graphMouse[0] - nodePos[0],
-            graphMouse[1] - nodePos[1],
-        ];
+        const pos = [graphMouse[0] - nodePos[0], graphMouse[1] - nodePos[1]];
         const width = (_e = (_b = host === null || host === void 0 ? void 0 : host.size) === null || _b === void 0 ? void 0 : _b[0]) !== null && _e !== void 0 ? _e : node.size[0];
         const height = (_f = (_c = globalThis.LiteGraph) === null || _c === void 0 ? void 0 : _c.NODE_WIDGET_HEIGHT) !== null && _f !== void 0 ? _f : 20;
-        if (!isOnNavArrow(pos, width, (_g = widget.last_y) !== null && _g !== void 0 ? _g : 0, height)) {
+        if (!isOnNavArrow(pos, width, (_g = widget.last_y) !== null && _g !== void 0 ? _g : 0, height))
             return false;
-        }
         widget.jumpToTarget();
         return true;
     };

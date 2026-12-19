@@ -9,6 +9,7 @@
 
 import {app} from "scripts/app.js";
 import {watchGraphChanges} from "../utils_graph_change.js";
+import {graphSubgraphs, onWorkflowGraphChanged} from "../comfy_compat.js";
 
 export abstract class BatchedGraphRefreshService {
   /** `graph.change` subscriptions, keyed by graph so stale ones can be dropped individually. */
@@ -58,10 +59,7 @@ export abstract class BatchedGraphRefreshService {
       return graphs;
     }
     graphs.add(root);
-    const subgraphs = root.subgraphs;
-    if (subgraphs?.values) {
-      for (const sub of subgraphs.values()) graphs.add(sub);
-    }
+    for (const sub of graphSubgraphs(root)) graphs.add(sub);
     return graphs;
   }
 
@@ -115,6 +113,14 @@ export abstract class BatchedGraphRefreshService {
     }
     canvasElement.addEventListener("litegraph:set-graph", () => {
       this.onGraphSwitched();
+      this.subscribeGraphChanges();
+      this.scheduleRun();
+    });
+    // Nodes 2.0 drags update node geometry without calling graph.change(). The official
+    // change tracker captures the canvas on pointer release and broadcasts graphChanged, so
+    // refresh immediately after a node has been moved into or out of a group instead of
+    // waiting for the next unrelated canvas click.
+    onWorkflowGraphChanged(app, () => {
       this.subscribeGraphChanges();
       this.scheduleRun();
     });
