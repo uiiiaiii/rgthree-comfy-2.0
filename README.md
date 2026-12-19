@@ -23,34 +23,34 @@
 
 # 🗓️ 版本说明
 
-## 2.0.7
+## 2.0.7（测试版）
 
 - 优化与修复
 
-## 2.0.6
+## 2.0.6（测试版）
 
 - **禁用节点 / 忽略节点（Fast Muter / Fast Bypasser）、禁用框 / 忽略多框（Fast Groups Muter / Fast Groups Bypasser）**：子图（Subgraph）兼容性加强
 
-## 2.0.5
+## 2.0.5（测试版）
 
 - 修复刷新页面时偶发插件加载失败、提示「缺失节点包」的问题
 - **禁用节点 / 忽略节点（Fast Muter / Fast Bypasser）、禁用框 / 忽略多框（Fast Groups Muter / Fast Groups Bypasser）**：修复切换工作流后控制器会匹配到其他工作流的节点、分组的问题，不再跨工作流
 - 切换工作流时释放旧工作流的图变更监听，避免旧工作流的改动触发当前工作流刷新
 
-## 2.0.4
+## 2.0.4（测试版）
 
 - 修复控制器显示问题
 - 修复切换工作流后，分组开关列表仍沿用旧缓存
 - 修复「匹配颜色」下拉框不出现 `none` 选项
 - 修复分组开关在子节点内无法发现子节点外部组框问题
 
-## 2.0.3
+## 2.0.3（测试版）
 
 - **禁用节点 / 忽略节点（Fast Muter / Fast Bypasser）、禁用框 / 忽略多框（Fast Groups Muter / Fast Groups Bypasser）**：增加子图（Subgraph）支持，开关可接入子图输入并在子图节点上操作
 - **Nodes 2.0 模式**：节点右键菜单增加「RG 属性」入口，可直接设置节点属性
 - 修复若干已知问题
 
-## 2.0.2
+## 2.0.2（测试版）
 
 - **禁用节点 / 忽略节点（Fast Muter / Fast Bypasser）、禁用框 / 忽略多框（Fast Groups Muter / Fast Groups Bypasser）**：四个节点的 UI 调整，为后续功能做准备
 
